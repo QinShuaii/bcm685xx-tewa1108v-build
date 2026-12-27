@@ -16,8 +16,17 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
    - NGPON_RX_PLOAM_TRFC(1) (+0x0094) = 0x7FE (ONU-ID 0x3FE, FILT_EN=1)
    - NGPON_RX_PLOAM_BCST    (+0x0098) = 0x7FF (ONU-ID 0x3FF, FILT_EN=1)
    - NGPON_RX_PLP2_BCST(0..1) (+0x00a8/+0x00ac) = 0 (NG-PON2 only)
+   - NGPON_RX_ASSIGN_LAST_FLOW (+0x0600) = 0xDA62 (stock ngpon_link_reset)
+   - Do not write NGPON_RX_PROP_IDLE_PORTID (+0x0f28); stock leaves reset default
 5. bcm6856_pon_main.c: Expose NGPON_RX PONID/SFC/PLOAM-filter/PLP PM registers
-   in /sys/kernel/debug/bcm6856_pon/regs for PLOAM reception diagnostics.
+   in /sys/kernel/debug/bcm6856_pon/regs and BBH_RX_WAN PM/DBG counters in
+   /sys/kernel/debug/bcm6856_pon/xrdp_wan for PLOAM reception diagnostics.
+6. bcm6856_xrdp_main.c: Align BBH_RX_WAN (channel 6) configuration with stock
+   rdpa.ko bbh_rx_cfg(6) / _data_path_init:
+   - EXCLQCFG = 0x00300003 (adds BIT(20) EXC_EN required for PON exception/PLOAM
+     dispatch; stock enables it before PLOAM_EN / USER_PRIORITY3_EN / NO_CHECK)
+   - SDMACFG = 0x00002020 (stock channel-6 SDMA table entry {0x00,0x20,0x16})
+   - MINPKT0 = 0x60600e40, MAXPKT1 = 0x00000000 (stock slot2/3 values)
 """
 import sys
 from pathlib import Path
@@ -137,11 +146,53 @@ new_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && 
 \t\t\t\t   readl(pon->ngpon + 0x98), readl(pon->ngpon + 0x9c),
 \t\t\t\t   readl(pon->ngpon + 0xa8), readl(pon->ngpon + 0xac));
 \t\t\tseq_printf(s, "  NGPON_PLOAM_PM (+0x103c..+0x1040): PLP_VALID_BCST=%08x PLP_MIC_ERR=%08x\\n",
-\t\t\t\t   readl(pon->ngpon + 0x103c), readl(pon->ngpon + 0x1040));"""
+\t\t\t\t   readl(pon->ngpon + 0x103c), readl(pon->ngpon + 0x1040));
+\t\t\tseq_printf(s, "  NGPON_RX_PM (+0x1000..+0x106c): LOF=%08x DEL_LCDG=%08x DEL_PASS=%08x XHP_PASS=%08x XGEM_OVR=%08x FEC_CW=%08x FEC_UC=%08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x1000), readl(pon->ngpon + 0x1010),
+\t\t\t\t   readl(pon->ngpon + 0x101c), readl(pon->ngpon + 0x1028),
+\t\t\t\t   readl(pon->ngpon + 0x1058), readl(pon->ngpon + 0x1068),
+\t\t\t\t   readl(pon->ngpon + 0x106c));
+\t\t\tseq_printf(s, "  NGPON_RX_ASSIGN (+0x200..+0x600): FLOW0=%08x FLOW1=%08x LAST_FLOW=%08x PROP_PLP_CFG=%08x IDLE_PORTID=%08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x200), readl(pon->ngpon + 0x204),
+\t\t\t\t   readl(pon->ngpon + 0x600), readl(pon->ngpon + 0xf14),
+\t\t\t\t   readl(pon->ngpon + 0xf28));"""
 assert old_dbg_ngpon in main, "dbg_regs_show NGPON block not found in bcm6856_pon_main.c"
 main = main.replace(old_dbg_ngpon, new_dbg_ngpon, 1)
+
+# 5b. Patch bcm6856_pon_main.c: dump BBH_RX_WAN PM & DBG counters in xrdp_wan debugfs
+old_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (0x82d95800, first 0x80 bytes) ===\\n");
+\tif (pon->bbh_rx_wan) {
+\t\tfor (off = 0; off < 0x80; off += 0x10)
+\t\t\tseq_printf(s, "  +0x%03x: %08x %08x %08x %08x\\n", off,
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0x0),
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0x4),
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0x8),
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0xc));
+\t}"""
+new_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (0x82d95800, first 0x80 bytes) ===\\n");
+\tif (pon->bbh_rx_wan) {
+\t\tfor (off = 0; off < 0x80; off += 0x10)
+\t\t\tseq_printf(s, "  +0x%03x: %08x %08x %08x %08x\\n", off,
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0x0),
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0x4),
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0x8),
+\t\t\t\t   readl(pon->bbh_rx_wan + off + 0xc));
+\t\tseq_printf(s, "  BBH_RX_WAN PM: INPKT=%08x INPLOAM=%08x TOOSHORT=%08x TOOLONG=%08x CRC=%08x ENC=%08x\\n",
+\t\t\t   readl(pon->bbh_rx_wan + 0x100), readl(pon->bbh_rx_wan + 0x130),
+\t\t\t   readl(pon->bbh_rx_wan + 0x10c), readl(pon->bbh_rx_wan + 0x110),
+\t\t\t   readl(pon->bbh_rx_wan + 0x114), readl(pon->bbh_rx_wan + 0x118));
+\t\tseq_printf(s, "  BBH_RX_WAN PM2: DISPCONG=%08x DISPCONG_P=%08x NOSBPM=%08x NOSBPM_P=%08x NOSDMA=%08x NOSDMA_P=%08x\\n",
+\t\t\t   readl(pon->bbh_rx_wan + 0x11c), readl(pon->bbh_rx_wan + 0x138),
+\t\t\t   readl(pon->bbh_rx_wan + 0x124), readl(pon->bbh_rx_wan + 0x13c),
+\t\t\t   readl(pon->bbh_rx_wan + 0x12c), readl(pon->bbh_rx_wan + 0x140));
+\t\tseq_printf(s, "  BBH_RX_WAN DBG: CREDITCNT=%08x SDMACNT=%08x DROPSTATUS=%08x\\n",
+\t\t\t   readl(pon->bbh_rx_wan + 0x234), readl(pon->bbh_rx_wan + 0x238),
+\t\t\t   readl(pon->bbh_rx_wan + 0x2a4));
+\t}"""
+assert old_dbg_xrdp in main, "dbg_xrdp_wan BBH_RX_WAN block not found in bcm6856_pon_main.c"
+main = main.replace(old_dbg_xrdp, new_dbg_xrdp, 1)
 main_path.write_text(main, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger + NGPON_RX PLOAM debugfs)")
+print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger + NGPON_RX/BBH_RX_WAN debugfs)")
 
 # 4. Patch bcm6856_pon_ngpon.c: align NGPON_RX PLOAM filter registers with stock ngponstack.ko
 ngpon_path = KMOD / "bcm6856_pon_ngpon.c"
@@ -172,5 +223,60 @@ new_ploam_filt = """\t/*
 \twritel(NGPON_RX_PLOAM_GLOBAL_EN, pon->ngpon + NGPON_RX_PLOAM_GENCFG);"""
 assert old_ploam_filt in ngpon, "PLOAM filter block not found in bcm6856_pon_ngpon.c"
 ngpon = ngpon.replace(old_ploam_filt, new_ploam_filt, 1)
+
+# 4b. Match stock ngpon_link_reset(): LAST_FLOW=0xDA62; do not write IDLE_PORTID
+old_idle = "\twritel(0x0000ffffU, pon->ngpon + NGPON_RX_PROP_IDLE_PORTID);\n"
+new_idle = "\t/* Stock ngponstack.ko leaves PROP_IDLE_PORTID at hardware reset default */\n"
+assert old_idle in ngpon, "PROP_IDLE_PORTID write not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_idle, new_idle, 1)
+
+old_lastflow = "\twritel(0xffffU, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
+new_lastflow = "\t/* Stock ngpon_link_reset() writes NGPON_RX_ASSIGN_LAST_FLOW = 0xDA62 */\n\twritel(0xda62U, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
+assert old_lastflow in ngpon, "LAST_FLOW write not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_lastflow, new_lastflow, 1)
+
 ngpon_path.write_text(ngpon, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_ngpon.c (NGPON_RX PLOAM_TRFC(1)=0x7FE, PLP2_BCST(0)=0)")
+print("[OK] Patched bcm6856_pon_ngpon.c (NGPON_RX PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62)")
+
+# 6. Patch bcm6856_xrdp_main.c: align BBH_RX_WAN (ch6) with stock rdpa.ko bbh_rx_cfg(6)
+xrdp_path = (KMOD.parents[3] / "target/linux/bcmbca/files-6.18/drivers/net/ethernet/"
+             "broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c")
+assert xrdp_path.is_file(), f"Missing xrdp driver source: {xrdp_path}"
+xrdp = xrdp_path.read_text(encoding="utf-8")
+
+old_excl = (
+    "\twritel_relaxed(is_epon ? 0x00010100U : 0x00200003U,\n"
+    "\t\t       rxw + BCM6856_BBH_RX_EXCLQCFG);"
+)
+new_excl = (
+    "\t/*\n"
+    "\t * Stock rdpa.ko bbh_rx_cfg(6) sets EXC_EN (BIT(20)) on WAN channel 6\n"
+    "\t * before data_path_init_fiber enables PLOAM_EN (BIT0),\n"
+    "\t * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).\n"
+    "\t */\n"
+    "\twritel_relaxed(is_epon ? 0x00010100U : 0x00300003U,\n"
+    "\t\t       rxw + BCM6856_BBH_RX_EXCLQCFG);"
+)
+assert old_excl in xrdp, "EXCLQCFG write not found in bcm6856_xrdp_main.c"
+xrdp = xrdp.replace(old_excl, new_excl, 1)
+
+old_sdma = "\twritel_relaxed(0x00001f20U, rxw + BCM6856_BBH_RX_SDMACFG);"
+new_sdma = (
+    "\t/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */\n"
+    "\twritel_relaxed(0x00002020U, rxw + BCM6856_BBH_RX_SDMACFG);"
+)
+assert old_sdma in xrdp, "SDMACFG write not found in bcm6856_xrdp_main.c"
+xrdp = xrdp.replace(old_sdma, new_sdma, 1)
+
+old_minsize = "\twritel_relaxed(0x40400e40U, rxw + BCM6856_BBH_RX_MINPKT0);"
+new_minsize = "\twritel_relaxed(0x60600e40U, rxw + BCM6856_BBH_RX_MINPKT0);"
+assert old_minsize in xrdp, "MINPKT0 write not found in bcm6856_xrdp_main.c"
+xrdp = xrdp.replace(old_minsize, new_minsize, 1)
+
+old_max1 = "\twritel_relaxed(0x07d007d0U, rxw + BCM6856_BBH_RX_MAXPKT1);"
+new_max1 = "\twritel_relaxed(0x00000000U, rxw + BCM6856_BBH_RX_MAXPKT1);"
+assert old_max1 in xrdp, "MAXPKT1 write not found in bcm6856_xrdp_main.c"
+xrdp = xrdp.replace(old_max1, new_max1, 1)
+
+xrdp_path.write_text(xrdp, encoding="utf-8")
+print("[OK] Patched bcm6856_xrdp_main.c (BBH_RX_WAN EXCLQCFG=0x00300003, SDMACFG=0x2020)")
