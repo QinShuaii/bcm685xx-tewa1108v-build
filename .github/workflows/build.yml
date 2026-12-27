@@ -20,7 +20,7 @@ permissions:
 jobs:
   build-tools:
     name: Build Rust Tools (factory & migration-tools)
-    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.uboot_only) && !contains(github.event.head_commit.message, '[uboot-only]') }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.uboot_only) && !contains(github.event.head_commit.message, '[uboot-only]') && !contains(github.event.head_commit.message, '[owrt-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Install build dependencies
@@ -88,7 +88,7 @@ jobs:
 
   build-uboot:
     name: Build Open-Source U-Boot 2026.07 (TEWA-1108V)
-    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') && !contains(github.event.head_commit.message, '[owrt-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout builder helper
@@ -130,6 +130,11 @@ jobs:
     if: ${{ (github.event_name != 'workflow_dispatch' || (!inputs.tools_only && !inputs.uboot_only)) && !contains(github.event.head_commit.message, '[tools-only]') && !contains(github.event.head_commit.message, '[uboot-only]') }}
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout builder helper
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
       - name: Free disk space on runner
         run: |
           df -h
@@ -149,7 +154,7 @@ jobs:
             file wget zstd time ccache jq device-tree-compiler libelf-dev \
             pkg-config cmake ninja-build
 
-      - name: Clone bcm685xx-immortalwrt & update feeds
+      - name: Clone bcm685xx-immortalwrt, update feeds & apply PON patch
         run: |
           set -euxo pipefail
           git clone --depth 1 https://github.com/crysister/bcm685xx-immortalwrt.git openwrt
@@ -157,6 +162,8 @@ jobs:
           cp feeds.conf.default feeds.conf
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          cd ..
+          python3 builder/patch_pon.py
 
       - name: Cache ImmortalWrt downloads & ccache
         uses: actions/cache@v4
@@ -196,7 +203,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [ build-tools, build-uboot, build-immortalwrt ]
-    if: ${{ (github.event_name != 'workflow_dispatch' || (!inputs.tools_only && !inputs.uboot_only)) && !contains(github.event.head_commit.message, '[tools-only]') && !contains(github.event.head_commit.message, '[uboot-only]') }}
+    if: ${{ !cancelled() && (needs.build-immortalwrt.result == 'success' || needs.build-uboot.result == 'success' || needs.build-tools.result == 'success') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
