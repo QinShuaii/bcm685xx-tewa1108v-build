@@ -4,6 +4,11 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      tools_only:
+        description: 'Only build Rust tools (skip U-Boot & ImmortalWrt)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -48,6 +53,18 @@ jobs:
           set -euxo pipefail
           git clone --depth 1 https://github.com/crysister/bcm685xx-migration-tools.git migration-src
           cd migration-src
+          # Fix Linux 4.19 sysfs UBI LEB size attribute name (eraseblock_size vs leb_size)
+          python3 -c '
+          from pathlib import Path
+          p = Path("src/ubi.rs")
+          s = p.read_text(encoding="utf-8")
+          old = """let leb_size = read_sysfs_u64(base, "leb_size")"""
+          new = """let leb_size = read_sysfs_u64(base, "eraseblock_size").or_else(|_| read_sysfs_u64(base, "leb_size"))"""
+          if old in s:
+              s = s.replace(old, new, 1)
+              p.write_text(s, encoding="utf-8")
+              print("Patched src/ubi.rs: eraseblock_size with leb_size fallback")
+          '
           cargo test
           cargo build --release --target aarch64-unknown-linux-musl
           cp target/aarch64-unknown-linux-musl/release/bcm685xx-migration-tools ../dist/bcm685xx-migration-tools-aarch64
@@ -68,6 +85,7 @@ jobs:
 
   build-uboot:
     name: Build Open-Source U-Boot 2026.07 (TEWA-1108V)
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Install U-Boot build dependencies
@@ -100,6 +118,7 @@ jobs:
 
   build-immortalwrt:
     name: Build ImmortalWrt Linux 6.18 (TEWA-1108V)
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Free disk space on runner
@@ -157,6 +176,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [ build-tools, build-uboot, build-immortalwrt ]
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
