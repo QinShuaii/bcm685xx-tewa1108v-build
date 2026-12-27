@@ -9,6 +9,10 @@ on:
         description: 'Only build Rust tools (skip U-Boot & ImmortalWrt)'
         type: boolean
         default: false
+      uboot_only:
+        description: 'Only build U-Boot (skip Rust tools & ImmortalWrt)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,6 +20,7 @@ permissions:
 jobs:
   build-tools:
     name: Build Rust Tools (factory & migration-tools)
+    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.uboot_only) && !contains(github.event.head_commit.message, '[uboot-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Install build dependencies
@@ -101,6 +106,262 @@ jobs:
           set -euxo pipefail
           git clone --depth 1 https://github.com/crysister/bcm685xx-uboot.git uboot-src
           cd uboot-src
+
+          # 1. Repack httpd-page.html as plain UTF-8 HTML (fixes 1-byte truncated gzip blank page in browsers)
+          python3 - <<'PY'
+          from pathlib import Path
+          src = Path("net/lwip/httpd-page-src.html").read_bytes()
+          head = (
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/html; charset=utf-8\r\n"
+              "Cache-Control: no-store\r\n"
+              "Connection: close\r\n"
+              f"Content-Length: {len(src)}\r\n\r\n"
+          ).encode("ascii")
+          Path("net/lwip/httpd-page.html").write_bytes(head + src)
+          print(f"Packed plain UTF-8 httpd-page.html: header={len(head)} B, body={len(src)} B, total={len(head)+len(src)} B")
+          PY
+
+          # 2. Add cold-boot diagnostic reason to tewa_boot_openwrt / do_tewa_boot / board_autoboot_fail
+          #    and avoid stale loadaddr=0x01000000 when booting FIT owrt
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # Patch bcm685xx_boot.c
+          bp = Path("board/broadcom/bcmbca/bcm685xx_boot.c")
+          bs = bp.read_text(encoding="utf-8")
+
+          diag_decl = """static char tewa_boot_diag_buf[192] = "cold-or-direct";
+
+const char *tewa_boot_diag(void)
+{
+\treturn tewa_boot_diag_buf;
+}
+
+static void tewa_set_diag(const char *fmt, ...)
+{
+\tva_list ap;
+\tva_start(ap, fmt);
+\tvsnprintf(tewa_boot_diag_buf, sizeof(tewa_boot_diag_buf), fmt, ap);
+\tva_end(ap);
+\tprintf("TEWA boot diag: %s\\n", tewa_boot_diag_buf);
+}
+"""
+          assert "static enum tewa_led_state tewa_led_cur" in bs
+          if "tewa_boot_diag_buf" not in bs:
+              bs = bs.replace(
+                  "#include <linux/string.h>",
+                  "#include <linux/string.h>\n#include <stdarg.h>",
+                  1,
+              )
+              bs = bs.replace(
+                  "static enum tewa_led_state tewa_led_cur = TEWA_LED_OFF;",
+                  diag_decl + "\nstatic enum tewa_led_state tewa_led_cur = TEWA_LED_OFF;",
+                  1,
+              )
+
+          # Record exact failure step in tewa_boot_openwrt()
+          old_boot = """int tewa_boot_openwrt(void)
+{
+#if IS_ENABLED(CONFIG_CMD_UBI) && IS_ENABLED(CONFIG_FIT)
+\tulong addr = env_get_ulong("loadaddr", 16, TEWA_DEFAULT_LOADADDR);
+\tphys_addr_t safe_end = min_t(phys_addr_t,
+\t\t\t\t     gd->ram_base + gd->ram_size,
+\t\t\t\t     gd->start_addr_sp);
+\tsize_t used_bytes = 0;
+\tvoid *buf;
+\tint ret;
+
+\tret = tewa_ubi_attach_image();
+\tif (ret) {
+\t\tprintf("UBI attach '%s' failed (%d).\\n", TEWA_UBI_PART, ret);
+\t\treturn ret;
+\t}
+
+\tif (!ubi_volume_exists(TEWA_VOL_OWRT)) {
+\t\tprintf("OpenWrt volume '%s' does not exist.\\n", TEWA_VOL_OWRT);
+\t\treturn -ENOENT;
+\t}
+
+\tret = ubi_volume_get_size(TEWA_VOL_OWRT, &used_bytes, NULL);
+\tif (ret || !used_bytes) {
+\t\tprintf("Cannot determine size of volume '%s' (%d).\\n",
+\t\t       TEWA_VOL_OWRT, ret);
+\t\treturn ret ? tewa_ubi_norm_err(ret) : -ENOENT;
+\t}
+
+\tif (addr < TEWA_UPLOAD_MIN_ADDR ||
+\t    (phys_addr_t)addr + used_bytes < (phys_addr_t)addr ||
+\t    (phys_addr_t)addr + used_bytes > safe_end) {
+\t\tprintf("Volume '%s' (%zu bytes) does not fit at loadaddr 0x%lx.\\n",
+\t\t       TEWA_VOL_OWRT, used_bytes, addr);
+\t\treturn -ENOMEM;
+\t}
+
+\tbuf = map_sysmem(addr, used_bytes);
+\tret = ubi_volume_read((char *)TEWA_VOL_OWRT, (char *)buf, 0,
+\t\t\t      used_bytes);
+\tif (ret) {
+\t\tunmap_sysmem(buf);
+\t\tprintf("Failed to read '%s' (%d).\\n", TEWA_VOL_OWRT, ret);
+\t\treturn tewa_ubi_norm_err(ret);
+\t}
+
+\tret = fit_check_format(buf, used_bytes);
+\tunmap_sysmem(buf);
+\tif (ret) {
+\t\tprintf("Volume '%s' is not a valid FIT image (%d).\\n",
+\t\t       TEWA_VOL_OWRT, ret);
+\t\treturn -EINVAL;
+\t}
+
+\ttewa_led_apply(TEWA_LED_OFF);
+#if IS_ENABLED(CONFIG_DM_ETH) || IS_ENABLED(CONFIG_NET)
+\teth_halt();
+#endif
+\tprintf("Booting OpenWrt FIT from '%s' at 0x%lx (%zu bytes)...\\n",
+\t       TEWA_VOL_OWRT, addr, used_bytes);
+\tret = run_commandf("bootm 0x%lx", addr);
+\treturn ret ? -EIO : 0;
+#else
+\treturn -ENOSYS;
+#endif
+}"""
+          new_boot = """int tewa_boot_openwrt(void)
+{
+#if IS_ENABLED(CONFIG_CMD_UBI) && IS_ENABLED(CONFIG_FIT)
+\tulong addr = env_get_ulong("loadaddr", 16, TEWA_DEFAULT_LOADADDR);
+\tphys_addr_t safe_end = min_t(phys_addr_t,
+\t\t\t\t     gd->ram_base + gd->ram_size,
+\t\t\t\t     gd->start_addr_sp);
+\tsize_t used_bytes = 0;
+\tvoid *buf;
+\tint ret;
+
+\tif (addr < TEWA_DEFAULT_LOADADDR)
+\t\taddr = TEWA_DEFAULT_LOADADDR;
+
+\tret = tewa_ubi_attach_image();
+\tif (ret) {
+\t\ttewa_set_diag("owrt:ubi_attach=%d", ret);
+\t\tprintf("UBI attach '%s' failed (%d).\\n", TEWA_UBI_PART, ret);
+\t\treturn ret;
+\t}
+
+\tif (!ubi_volume_exists(TEWA_VOL_OWRT)) {
+\t\ttewa_set_diag("owrt:no_vol");
+\t\tprintf("OpenWrt volume '%s' does not exist.\\n", TEWA_VOL_OWRT);
+\t\treturn -ENOENT;
+\t}
+
+\tret = ubi_volume_get_size(TEWA_VOL_OWRT, &used_bytes, NULL);
+\tif (ret || !used_bytes) {
+\t\ttewa_set_diag("owrt:get_size=%d", ret);
+\t\tprintf("Cannot determine size of volume '%s' (%d).\\n",
+\t\t       TEWA_VOL_OWRT, ret);
+\t\treturn ret ? tewa_ubi_norm_err(ret) : -ENOENT;
+\t}
+
+\tif (addr < TEWA_UPLOAD_MIN_ADDR ||
+\t    (phys_addr_t)addr + used_bytes < (phys_addr_t)addr ||
+\t    (phys_addr_t)addr + used_bytes > safe_end) {
+\t\ttewa_set_diag("owrt:oom addr=0x%lx sz=%zu end=0x%llx", addr, used_bytes, (unsigned long long)safe_end);
+\t\tprintf("Volume '%s' (%zu bytes) does not fit at loadaddr 0x%lx.\\n",
+\t\t       TEWA_VOL_OWRT, used_bytes, addr);
+\t\treturn -ENOMEM;
+\t}
+
+\tbuf = map_sysmem(addr, used_bytes);
+\tret = ubi_volume_read((char *)TEWA_VOL_OWRT, (char *)buf, 0,
+\t\t\t      used_bytes);
+\tif (ret) {
+\t\tunmap_sysmem(buf);
+\t\ttewa_set_diag("owrt:ubi_read=%d", ret);
+\t\tprintf("Failed to read '%s' (%d).\\n", TEWA_VOL_OWRT, ret);
+\t\treturn tewa_ubi_norm_err(ret);
+\t}
+
+\tret = fit_check_format(buf, used_bytes);
+\tunmap_sysmem(buf);
+\tif (ret) {
+\t\ttewa_set_diag("owrt:bad_fit=%d", ret);
+\t\tprintf("Volume '%s' is not a valid FIT image (%d).\\n",
+\t\t       TEWA_VOL_OWRT, ret);
+\t\treturn -EINVAL;
+\t}
+
+\ttewa_led_apply(TEWA_LED_OFF);
+#if IS_ENABLED(CONFIG_DM_ETH) || IS_ENABLED(CONFIG_NET)
+\teth_halt();
+#endif
+\tprintf("Booting OpenWrt FIT from '%s' at 0x%lx (%zu bytes)...\\n",
+\t       TEWA_VOL_OWRT, addr, used_bytes);
+\tret = run_commandf("bootm 0x%lx", addr);
+\tif (ret)
+\t\ttewa_set_diag("owrt:bootm=%d addr=0x%lx", ret, addr);
+\treturn ret ? -EIO : 0;
+#else
+\treturn -ENOSYS;
+#endif
+}"""
+          assert old_boot in bs, "old_boot not found"
+          bs = bs.replace(old_boot, new_boot, 1)
+
+          old_fail = """void board_autoboot_fail(void)
+{
+\tputs("Autoboot failed -> entering TEWA Web Recovery\\n");
+\ttewa_run_recovery();
+}"""
+          new_fail = """void board_autoboot_fail(void)
+{
+\ttewa_set_diag("autoboot_fail");
+\tputs("Autoboot failed -> entering TEWA Web Recovery\\n");
+\ttewa_run_recovery();
+}"""
+          assert old_fail in bs
+          bs = bs.replace(old_fail, new_fail, 1)
+
+          old_rst = """\t\tprintf("Reset button detected (GPIO82=%d, raw=0x%08x, latched=%d) -> entering TEWA Web Recovery\\n",
+\t\t       (raw & BIT(TEWA_GPIO_BTN_RESET % 32)) ? 1 : 0,
+\t\t       raw, was_latched ? 1 : 0);"""
+          new_rst = """\t\ttewa_set_diag("reset_btn gpio82=%d raw=0x%08x latched=%d",
+\t\t\t      (raw & BIT(TEWA_GPIO_BTN_RESET % 32)) ? 1 : 0,
+\t\t\t      raw, was_latched ? 1 : 0);
+\t\tprintf("Reset button detected (GPIO82=%d, raw=0x%08x, latched=%d) -> entering TEWA Web Recovery\\n",
+\t\t       (raw & BIT(TEWA_GPIO_BTN_RESET % 32)) ? 1 : 0,
+\t\t       raw, was_latched ? 1 : 0);"""
+          assert old_rst in bs
+          bs = bs.replace(old_rst, new_rst, 1)
+
+          old_def = """\treturn tewa_run_recovery() ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}"""
+          new_def = """\ttewa_set_diag("default_target=%s", target);
+\treturn tewa_run_recovery() ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
+}"""
+          assert old_def in bs
+          bs = bs.replace(old_def, new_def, 1)
+
+          bp.write_text(bs, encoding="utf-8")
+
+          # Expose tewa_boot_diag() in bcm685xx_recovery.h & bcm685xx_httpd.c
+          hp = Path("board/broadcom/bcmbca/bcm685xx_recovery.h")
+          hs = hp.read_text(encoding="utf-8")
+          if "tewa_boot_diag" not in hs:
+              hs = hs.replace("int tewa_run_recovery(void);", "int tewa_run_recovery(void);\nconst char *tewa_boot_diag(void);", 1)
+              hp.write_text(hs, encoding="utf-8")
+
+          cp = Path("board/broadcom/bcmbca/bcm685xx_httpd.c")
+          cs = cp.read_text(encoding="utf-8")
+          if "last_boot_diag" not in cs:
+              cs = cs.replace(
+                  'json_printf(json, ",\\"project_version\\":");',
+                  'json_printf(json, ",\\"last_boot_diag\\":"); json_string(json, tewa_boot_diag());\n\tjson_printf(json, ",\\"project_version\\":");',
+                  1,
+              )
+              cp.write_text(cs, encoding="utf-8")
+          print("Patched bcm685xx-uboot successfully")
+          PY
+
           make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- tewa_1108v_defconfig
           make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc)
           mkdir -p ../dist
@@ -118,7 +379,7 @@ jobs:
 
   build-immortalwrt:
     name: Build ImmortalWrt Linux 6.18 (TEWA-1108V)
-    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || (!inputs.tools_only && !inputs.uboot_only)) && !contains(github.event.head_commit.message, '[tools-only]') && !contains(github.event.head_commit.message, '[uboot-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Free disk space on runner
@@ -187,7 +448,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [ build-tools, build-uboot, build-immortalwrt ]
-    if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.tools_only) && !contains(github.event.head_commit.message, '[tools-only]') }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || (!inputs.tools_only && !inputs.uboot_only)) && !contains(github.event.head_commit.message, '[tools-only]') && !contains(github.event.head_commit.message, '[uboot-only]') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
