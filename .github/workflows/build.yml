@@ -149,11 +149,22 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Cache ImmortalWrt downloads & ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            openwrt/.ccache
+          key: immortalwrt-bcmbca-${{ github.run_id }}
+          restore-keys: |
+            immortalwrt-bcmbca-
+
       - name: Configure & build ImmortalWrt
         run: |
           set -euxo pipefail
           cd openwrt
           cp configs/bcm685xx.config .config
+          echo "CONFIG_CCACHE=y" >> .config
           make defconfig
           make download -j8
           make -j$(nproc) || make -j1 V=s
@@ -162,7 +173,7 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p dist
-          cp -v openwrt/bin/targets/bcmbca/generic/* dist/
+          find openwrt/bin/targets/bcmbca/generic -maxdepth 1 -type f -exec cp -v {} dist/ \;
           cd dist
           ls -lh
           sha256sum * | tee SHA256SUMS.immortalwrt
