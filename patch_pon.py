@@ -10,6 +10,14 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
 3. bcm6856_pon_main.c: Fix inverted auto_probe_step() trigger condition
    (!serdes_pll_lock -> active_mode == OFF) so AUTO mode actually runs passive
    wantypedet when Eagle ONU10G PLL is locked.
+4. bcm6856_pon_ngpon.c: Align NGPON_RX PLOAM broadcast filter registers with
+   stock ngponstack.ko so 0x3FE PLOAMs (Burst_Profile in O2) are not dropped:
+   - NGPON_RX_PLOAM_TRFC(0) (+0x0090) = 0x400 (ONU-ID 0x000, FILT_EN=1)
+   - NGPON_RX_PLOAM_TRFC(1) (+0x0094) = 0x7FE (ONU-ID 0x3FE, FILT_EN=1)
+   - NGPON_RX_PLOAM_BCST    (+0x0098) = 0x7FF (ONU-ID 0x3FF, FILT_EN=1)
+   - NGPON_RX_PLP2_BCST(0..1) (+0x00a8/+0x00ac) = 0 (NG-PON2 only)
+5. bcm6856_pon_main.c: Expose NGPON_RX PONID/SFC/PLOAM-filter/PLP PM registers
+   in /sys/kernel/debug/bcm6856_pon/regs for PLOAM reception diagnostics.
 """
 import sys
 from pathlib import Path
@@ -111,5 +119,58 @@ new_main = """\t/* Optical carrier present: step AUTO passive RX probe until loc
 \t\tbcm6856_pon_serdes_auto_probe_step(pon);"""
 assert old_main in main, "auto_probe_step trigger not found in bcm6856_pon_main.c"
 main = main.replace(old_main, new_main, 1)
+
+# 5. Patch bcm6856_pon_main.c: add NGPON_RX PLOAM/SFC/PONID/PLP diagnostics in debugfs regs
+old_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && pon->ngpon) {
+\t\t\tseq_printf(s, "  NGPON    (0x82db4000): %08x %08x %08x %08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x0), readl(pon->ngpon + 0x4),
+\t\t\t\t   readl(pon->ngpon + 0x8), readl(pon->ngpon + 0xc));"""
+new_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && pon->ngpon) {
+\t\t\tseq_printf(s, "  NGPON    (0x82db4000): %08x %08x %08x %08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x0), readl(pon->ngpon + 0x4),
+\t\t\t\t   readl(pon->ngpon + 0x8), readl(pon->ngpon + 0xc));
+\t\t\tseq_printf(s, "  NGPON_SYNC (+0x020..+0x02c): PONID_MS=%08x PONID_LS=%08x SFC_MS=%08x SFC_LS=%08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x20), readl(pon->ngpon + 0x24),
+\t\t\t\t   readl(pon->ngpon + 0x28), readl(pon->ngpon + 0x2c));
+\t\t\tseq_printf(s, "  NGPON_PLOAM (+0x090..+0x0ac): TRFC0=%08x TRFC1=%08x BCST=%08x GENCFG=%08x PLP2_0=%08x PLP2_1=%08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x90), readl(pon->ngpon + 0x94),
+\t\t\t\t   readl(pon->ngpon + 0x98), readl(pon->ngpon + 0x9c),
+\t\t\t\t   readl(pon->ngpon + 0xa8), readl(pon->ngpon + 0xac));
+\t\t\tseq_printf(s, "  NGPON_PLOAM_PM (+0x103c..+0x1040): PLP_VALID_BCST=%08x PLP_MIC_ERR=%08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x103c), readl(pon->ngpon + 0x1040));"""
+assert old_dbg_ngpon in main, "dbg_regs_show NGPON block not found in bcm6856_pon_main.c"
+main = main.replace(old_dbg_ngpon, new_dbg_ngpon, 1)
 main_path.write_text(main, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger condition)")
+print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger + NGPON_RX PLOAM debugfs)")
+
+# 4. Patch bcm6856_pon_ngpon.c: align NGPON_RX PLOAM filter registers with stock ngponstack.ko
+ngpon_path = KMOD / "bcm6856_pon_ngpon.c"
+ngpon = ngpon_path.read_text(encoding="utf-8")
+old_ploam_filt = """\t/* 6. Enable broadcast PLOAM filters: 0x3FF (XG-PON1) & 0x3FE (Combo) */
+\twritel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
+\twritel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
+\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3ffU,
+\t       pon->ngpon + NGPON_RX_PLOAM_BCST);
+\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3feU,
+\t       pon->ngpon + NGPON_RX_PLP2_BCST(0));
+\twritel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(1));
+\twritel(NGPON_RX_PLOAM_GLOBAL_EN, pon->ngpon + NGPON_RX_PLOAM_GENCFG);"""
+new_ploam_filt = """\t/*
+\t * 6. Enable broadcast PLOAM filters matching stock ngponstack.ko
+\t *    (sm_o1_1_ds_frame_sync_event / ngpon_link_activate / ngpon_link_reset):
+\t *      PLOAM_TRFC(0) (+0x90) = 0x400 (ONU-ID 0x000, FILT_EN=1)
+\t *      PLOAM_TRFC(1) (+0x94) = 0x7FE (ONU-ID 0x3FE, FILT_EN=1)
+\t *      PLOAM_BCST    (+0x98) = 0x7FF (ONU-ID 0x3FF, FILT_EN=1)
+\t *      PLOAM_GENCFG  (+0x9c) = 1 (PLOAM_FILT_EN)
+\t *    PLP2_BCST(0..1) (+0xa8/+0xac) are NG-PON2-only; keep cleared.
+\t */
+\twritel(NGPON_RX_PLOAM_FILT_EN, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
+\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3feU, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
+\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3ffU, pon->ngpon + NGPON_RX_PLOAM_BCST);
+\twritel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(0));
+\twritel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(1));
+\twritel(NGPON_RX_PLOAM_GLOBAL_EN, pon->ngpon + NGPON_RX_PLOAM_GENCFG);"""
+assert old_ploam_filt in ngpon, "PLOAM filter block not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_ploam_filt, new_ploam_filt, 1)
+ngpon_path.write_text(ngpon, encoding="utf-8")
+print("[OK] Patched bcm6856_pon_ngpon.c (NGPON_RX PLOAM_TRFC(1)=0x7FE, PLP2_BCST(0)=0)")
