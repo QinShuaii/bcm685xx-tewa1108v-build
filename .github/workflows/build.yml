@@ -1,0 +1,181 @@
+name: Build BCM685xx (TEWA-1108V) Full Toolchain
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tools:
+    name: Build Rust Tools (factory & migration-tools)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            musl-tools gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            build-essential pkg-config file
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Build bcm685xx-factory (ARM64 static + host x86_64)
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/crysister/bcm685xx-factory.git factory-src
+          cd factory-src
+          cargo test
+          cargo build --release
+          # Cross-compile static aarch64-unknown-linux-musl (CC/CXX for lzokay-native)
+          CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc \
+          AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \
+          cargo build --release --target aarch64-unknown-linux-musl
+          mkdir -p ../dist
+          cp target/aarch64-unknown-linux-musl/release/bcm685xx-factory ../dist/bcm685xx-factory-aarch64
+          cp target/release/bcm685xx-factory ../dist/bcm685xx-factory-x86_64
+          file ../dist/bcm685xx-factory-*
+          ls -lh ../dist/bcm685xx-factory-*
+          cd ..
+
+      - name: Build bcm685xx-migration-tools (ARM64 static)
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/crysister/bcm685xx-migration-tools.git migration-src
+          cd migration-src
+          cargo test
+          cargo build --release --target aarch64-unknown-linux-musl
+          cp target/aarch64-unknown-linux-musl/release/bcm685xx-migration-tools ../dist/bcm685xx-migration-tools-aarch64
+          file ../dist/bcm685xx-migration-tools-aarch64
+          ls -lh ../dist/bcm685xx-migration-tools-aarch64
+          cd ..
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * | tee SHA256SUMS.tools
+
+      - name: Upload tools artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcm685xx-tools
+          path: dist/
+
+  build-uboot:
+    name: Build Open-Source U-Boot 2026.07 (TEWA-1108V)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install U-Boot build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu bc bison build-essential \
+            device-tree-compiler flex libssl-dev python3 \
+            python3-setuptools swig libgnutls28-dev uuid-dev file
+
+      - name: Clone & build bcm685xx-uboot
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/crysister/bcm685xx-uboot.git uboot-src
+          cd uboot-src
+          make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- tewa_1108v_defconfig
+          make O=build ARCH=arm CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc)
+          mkdir -p ../dist
+          cp build/u-boot.bin ../dist/u-boot.bin
+          cd ../dist
+          file u-boot.bin
+          ls -lh u-boot.bin
+          sha256sum u-boot.bin | tee SHA256SUMS.uboot
+
+      - name: Upload U-Boot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uboot-tewa-1108v
+          path: dist/
+
+  build-immortalwrt:
+    name: Build ImmortalWrt Linux 6.18 (TEWA-1108V)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/.ghcup \
+            /usr/local/share/powershell /usr/local/share/chromium || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install ImmortalWrt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libssl-dev python3-setuptools \
+            python3-pyelftools python3-dev rsync swig unzip zlib1g-dev \
+            file wget zstd time ccache jq device-tree-compiler libelf-dev \
+            pkg-config cmake ninja-build
+
+      - name: Clone bcm685xx-immortalwrt & update feeds
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/crysister/bcm685xx-immortalwrt.git openwrt
+          cd openwrt
+          cp feeds.conf.default feeds.conf
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure & build ImmortalWrt
+        run: |
+          set -euxo pipefail
+          cd openwrt
+          cp configs/bcm685xx.config .config
+          make defconfig
+          make download -j8
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect & verify artifacts
+        run: |
+          set -euxo pipefail
+          mkdir -p dist
+          cp -v openwrt/bin/targets/bcmbca/generic/* dist/
+          cd dist
+          ls -lh
+          sha256sum * | tee SHA256SUMS.immortalwrt
+
+      - name: Upload ImmortalWrt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-tewa-1108v
+          path: dist/
+
+  release:
+    name: Publish GitHub Release
+    needs: [ build-tools, build-uboot, build-immortalwrt ]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS & publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum $(ls -1 | grep -v '^SHA256SUMS') | tee SHA256SUMS.txt
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "BCM685xx TEWA-1108V Build #${{ github.run_number }}" \
+            --notes "Automated pure-source build from crysister/bcm685xx-* repositories." \
+            *
