@@ -8,8 +8,8 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
 2. bcm6856_pon_serdes.c: Align auto_probe_step() optical-present gate with bob->los
    and Page 0x80 validity.
 3. bcm6856_pon_main.c: Fix inverted auto_probe_step() trigger condition
-   (!serdes_pll_lock -> active_mode == OFF) so AUTO mode actually runs passive
-   wantypedet when Eagle ONU10G PLL is locked.
+   (!serdes_pll_lock -> active_mode == OFF) for older upstream trees; newer
+   upstream (>= b6fef76e) already contains this fix and is skipped.
 4. bcm6856_pon_ngpon.c: Align NGPON_RX PLOAM broadcast filter registers with
    stock ngponstack.ko so 0x3FE PLOAMs (Burst_Profile in O2) are not dropped:
    - NGPON_RX_PLOAM_TRFC(0) (+0x0090) = 0x400 (ONU-ID 0x000, FILT_EN=1)
@@ -126,8 +126,13 @@ new_main = """\t/* Optical carrier present: step AUTO passive RX probe until loc
 \tif (pon->mode == BCM6856_PON_MODE_AUTO &&
 \t    pon->active_mode == BCM6856_PON_MODE_OFF)
 \t\tbcm6856_pon_serdes_auto_probe_step(pon);"""
-assert old_main in main, "auto_probe_step trigger not found in bcm6856_pon_main.c"
-main = main.replace(old_main, new_main, 1)
+if old_main in main:
+    main = main.replace(old_main, new_main, 1)
+    print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger condition)")
+elif "bcm6856_pon_serdes_auto_probe_step(pon)" in main:
+    print("[SKIP] auto_probe_step trigger already fixed upstream in bcm6856_pon_main.c")
+else:
+    raise AssertionError("auto_probe_step trigger not found in bcm6856_pon_main.c")
 
 # 5. Patch bcm6856_pon_main.c: add NGPON_RX PLOAM/SFC/PONID/PLP diagnostics in debugfs regs
 old_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && pon->ngpon) {
@@ -235,8 +240,31 @@ new_lastflow = "\t/* Stock ngpon_link_reset() writes NGPON_RX_ASSIGN_LAST_FLOW =
 assert old_lastflow in ngpon, "LAST_FLOW write not found in bcm6856_pon_ngpon.c"
 ngpon = ngpon.replace(old_lastflow, new_lastflow, 1)
 
+# 4c. Newer upstream (audit+perf b6fef76e) also re-arms PLOAM filters in
+#     bcm6856_pon_ngpon_enter_o7_locked()->; keep those aligned too.
+#     Note: after step 4 replaced the ngpon_init() block, the remaining
+#     two-line TRFC(0)/TRFC(1)=0 sequence belongs to enter_o7_locked().
+old_o7_trfc = (
+    "\t\twritel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));\n"
+    "\t\twritel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));\n"
+)
+new_o7_trfc = (
+    "\t\twritel(NGPON_RX_PLOAM_FILT_EN, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));\n"
+    "\t\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3feU, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));\n"
+)
+if old_o7_trfc in ngpon:
+    ngpon = ngpon.replace(old_o7_trfc, new_o7_trfc, 1)
+
+old_o7_plp2 = (
+    "\t\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3feU,\n"
+    "\t\t       pon->ngpon + NGPON_RX_PLP2_BCST(0));\n"
+)
+new_o7_plp2 = "\t\twritel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(0));\n"
+if old_o7_plp2 in ngpon:
+    ngpon = ngpon.replace(old_o7_plp2, new_o7_plp2, 1)
+
 ngpon_path.write_text(ngpon, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_ngpon.c (NGPON_RX PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62)")
+print("[OK] Patched bcm6856_pon_ngpon.c (NGPON_RX PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62, O7 filters)")
 
 # 6. Patch bcm6856_xrdp_main.c: align BBH_RX_WAN (ch6) with stock rdpa.ko bbh_rx_cfg(6)
 xrdp_path = (KMOD.parents[3] / "target/linux/bcmbca/files-6.18/drivers/net/ethernet/"
