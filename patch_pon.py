@@ -18,6 +18,9 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
    - NGPON_RX_PLP2_BCST(0..1) (+0x00a8/+0x00ac) = 0 (NG-PON2 only)
    - NGPON_RX_ASSIGN_LAST_FLOW (+0x0600) = 0xDA62 (stock ngpon_link_reset)
    - Do not write NGPON_RX_PROP_IDLE_PORTID (+0x0f28); stock leaves reset default
+   - NGPON_RX_RCVRCFG (+0x0004) |= TMF_EN (BIT(5)): stock init_globals sets
+     g_xgpon_db[0x100]=1 (TMF_ENABLE, bit5) so stock RCVRCFG = 0x21 instead of
+     RX_EN-only 0x01; required for NGPON_RX to forward frames to BBH_RX_WAN.
 5. bcm6856_pon_main.c: Expose NGPON_RX PONID/SFC/PLOAM-filter/PLP PM registers
    in /sys/kernel/debug/bcm6856_pon/regs and BBH_RX_WAN PM/DBG counters in
    /sys/kernel/debug/bcm6856_pon/xrdp_wan for PLOAM reception diagnostics.
@@ -263,8 +266,19 @@ new_o7_plp2 = "\t\twritel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(0));\n"
 if old_o7_plp2 in ngpon:
     ngpon = ngpon.replace(old_o7_plp2, new_o7_plp2, 1)
 
+# 4d. Enable RCVRCFG.TMF_ENABLE (BIT(5)) to match stock init_globals()/activate()
+old_rcvr_init = "\twritel(NGPON_RX_RCVRCFG_MODE_XGPON, pon->ngpon + NGPON_RX_RCVRCFG);"
+new_rcvr_init = "\twritel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN, pon->ngpon + NGPON_RX_RCVRCFG);"
+assert old_rcvr_init in ngpon, "RCVRCFG init write not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_rcvr_init, new_rcvr_init, 1)
+
+old_rcvr_en = "NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_RX_EN"
+new_rcvr_en = "NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_RCVRCFG_RX_EN"
+assert old_rcvr_en in ngpon, "RCVRCFG RX_EN expression not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_rcvr_en, new_rcvr_en)
+
 ngpon_path.write_text(ngpon, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_ngpon.c (NGPON_RX PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62, O7 filters)")
+print("[OK] Patched bcm6856_pon_ngpon.c (PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62, RCVRCFG.TMF_EN=1, O7 filters)")
 
 # 6. Patch bcm6856_xrdp_main.c: align BBH_RX_WAN (ch6) with stock rdpa.ko bbh_rx_cfg(6)
 xrdp_path = (KMOD.parents[3] / "target/linux/bcmbca/files-6.18/drivers/net/ethernet/"
