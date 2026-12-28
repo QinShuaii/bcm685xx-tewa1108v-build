@@ -30,6 +30,8 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
      dispatch; stock enables it before PLOAM_EN / USER_PRIORITY3_EN / NO_CHECK)
    - SDMACFG = 0x00002020 (stock channel-6 SDMA table entry {0x00,0x20,0x16})
    - MINPKT0 = 0x60600e40, MAXPKT1 = 0x00000000 (stock slot2/3 values)
+7. 仅在 XG-PON 模式下按原厂初始化表设置 VIQ7 的 Credit 映射。
+   实机验证时对照 xrdp/wan_status 的 dispcong 第二项、inploam 和 rx_ploam。
 """
 import sys
 from pathlib import Path
@@ -320,5 +322,21 @@ new_max1 = "\twritel_relaxed(0x00000000U, rxw + BCM6856_BBH_RX_MAXPKT1);"
 assert old_max1 in xrdp, "MAXPKT1 write not found in bcm6856_xrdp_main.c"
 xrdp = xrdp.replace(old_max1, new_max1, 1)
 
+# 原厂 dispatcher_reorder_init 中 VIQ6 和 VIQ7 的高 16 位分别为 2 和 3。
+# 限定匹配 VIQ7 的整条写入，避免误改同样使用 crdt0 的 VIQ6。
+old_crdt7 = (
+    "\twritel_relaxed((crdt0 & 0xffff0000U) | 0x2dU,\n"
+    "\t\t       disp + BCM6856_DSPTCHR_CRDT_CFG(7));"
+)
+new_crdt7 = (
+    "\twritel_relaxed(mode == BCM6856_XRDP_PON_XGPON ? 0x0003002dU :\n"
+    "\t\t       ((crdt0 & 0xffff0000U) | 0x2dU),\n"
+    "\t\t       disp + BCM6856_DSPTCHR_CRDT_CFG(7));"
+)
+if xrdp.count(old_crdt7) != 1 or xrdp.count("BCM6856_DSPTCHR_CRDT_CFG(7)") != 1:
+    raise RuntimeError("VIQ7 写入位置发生变化，请复核上游 XRDP 驱动")
+xrdp = xrdp.replace(old_crdt7, new_crdt7, 1)
+
 xrdp_path.write_text(xrdp, encoding="utf-8")
+print("[OK] XG-PON VIQ7 CRDT_CFG=0x0003002d")
 print("[OK] Patched bcm6856_xrdp_main.c (BBH_RX_WAN EXCLQCFG=0x00300003, SDMACFG=0x2020)")
