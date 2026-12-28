@@ -337,6 +337,74 @@ if xrdp.count(old_crdt7) != 1 or xrdp.count("BCM6856_DSPTCHR_CRDT_CFG(7)") != 1:
     raise RuntimeError("VIQ7 写入位置发生变化，请复核上游 XRDP 驱动")
 xrdp = xrdp.replace(old_crdt7, new_crdt7, 1)
 
+# 只读采样。避免再次读取 BBH 的读清统计，由 wan_status 原有逻辑统一累计。
+def insert_before(source, anchor, block):
+    if source.count(anchor) != 1:
+        raise RuntimeError(f"诊断插入点缺失或不唯一：{anchor!r}")
+    return source.replace(anchor, block + anchor, 1)
+
+
+# 记录每次 XG-PON 接管前的值，不在自旋锁内输出日志。
+entry = "\tpon_port = priv->ports[BCM6856_PORT_PON];\n"
+pre = r'''	if (enable && mode == BCM6856_XRDP_PON_XGPON) {
+		dev_info(priv->dev,
+			 "PON pre-config VQ=%08x DLY=%08x NDL=%08x LIM6=%08x LIM7=%08x LIM13=%08x CRDT7=%08x CRDT13=%08x\n",
+			 readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_MASK_DLY_Q),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(6)),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(7)),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(13)),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_CRDT_CFG(7)),
+			 readl_relaxed(disp + BCM6856_DSPTCHR_CRDT_CFG(13)));
+	}
+'''
+xrdp = insert_before(xrdp, entry, pre)
+
+# 偏移、队列步长和字段宽度核对自原厂 rdpa.ko 的 DSPTCHR 寄存器表及 getter。
+debug_path = xrdp_path.with_name("bcm6856_debug.c")
+debug = debug_path.read_text(encoding="utf-8")
+anchor = '\tseq_puts(s, "\\n=== Core 0 PON_TX_CFG (0x1a40) & Active T-CONT Seq ===\\n");'
+diag = r'''	seq_printf(s, "PON_CONG status=%08x in_lo=%08x in_hi=%08x out_lo=%08x out_hi=%08x\n",
+		   readl_relaxed(disp + 0x188), readl_relaxed(disp + 0x18c),
+		   readl_relaxed(disp + 0x190), readl_relaxed(disp + 0x194),
+		   readl_relaxed(disp + 0x198));
+	seq_printf(s, "PON_DISP dly=%08x non_dly=%08x valid_crdt=%08x head_valid=%08x cohr_valid=%08x\n",
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_DLY_Q),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q),
+		   readl_relaxed(disp + 0x800), readl_relaxed(disp + 0x2680),
+		   readl_relaxed(disp + 0x2684));
+	seq_printf(s, "PON_POOL common_limit=%08x common_size=%08x guaranteed_limit=%08x guaranteed_size=%08x\n",
+		   readl_relaxed(disp + 0x4d0), readl_relaxed(disp + 0x4d4),
+		   readl_relaxed(disp + 0x4d8), readl_relaxed(disp + 0x4dc));
+	for (q = 0; q <= 13; q++) {
+		u32 lim;
+
+		/* 对照工作中的 LAN 队列 0、WAN 队列 6/7 及引导阶段的队列 13。 */
+		if (q != 0 && q != 6 && q != 7 && q != 13)
+			continue;
+		lim = readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(q));
+		seq_printf(s, "PON_VIQ q=%u in_cfg=%08x out_cfg=%08x in_size=%08x out_size=%08x "
+			   "limit_lo=%u limit_hi=%u credit_cnt=%u mapping=%08x cohr=%08x "
+			   "head=%08x tail=%08x bf_in=%08x bf_out=%08x\n",
+			   q, readl_relaxed(disp + 0x080 + 4 * q),
+			   readl_relaxed(disp + 0x100 + 4 * q),
+			   readl_relaxed(disp + 0x280 + 4 * q),
+			   readl_relaxed(disp + 0x680 + 4 * q),
+			   lim & 0x3ffU, (lim >> 10) & 0x3ffU, lim >> 20,
+			   readl_relaxed(disp + BCM6856_DSPTCHR_CRDT_CFG(q)),
+			   readl_relaxed(disp + BCM6856_DSPTCHR_Q_COHRENCY(q)),
+			   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(q)),
+			   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_TAIL(q)),
+			   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(q) + 8),
+			   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(q) + 4));
+	}
+
+'''
+debug = insert_before(debug, anchor, diag)
+debug_path.write_text(debug, encoding="utf-8")
+print("[OK] XRDP 启动前状态和只读队列诊断已加入")
+
 xrdp_path.write_text(xrdp, encoding="utf-8")
 print("[OK] XG-PON VIQ7 CRDT_CFG=0x0003002d")
 print("[OK] Patched bcm6856_xrdp_main.c (BBH_RX_WAN EXCLQCFG=0x00300003, SDMACFG=0x2020)")

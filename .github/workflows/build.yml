@@ -165,25 +165,103 @@ jobs:
           cd ..
           python3 builder/patch_pon.py
 
-      - name: Cache ImmortalWrt downloads & ccache
+      - name: Configure firmware and identify build dependencies
+        id: deps
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          cp configs/bcm685xx.config .config
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          make defconfig
+          grep -Fx 'CONFIG_DEVEL=y' .config
+          grep -Fx 'CONFIG_CCACHE=y' .config
+          grep -Fx 'CONFIG_TARGET_bcmbca_generic_DEVICE_tianyi_tewa_1108v=y' .config
+          # 本地驱动补丁不参与工具链键，完整配置、上游提交及构建机 ABI 参与。
+          ./scripts/feeds list -fs > "$RUNNER_TEMP/feeds.lock"
+          cat "$RUNNER_TEMP/feeds.lock"
+          fingerprint=$(
+            {
+              git rev-parse HEAD
+              sha256sum .config "$RUNNER_TEMP/feeds.lock" | cut -d' ' -f1
+              gcc -dumpmachine
+              gcc -dumpfullversion
+              getconf GNU_LIBC_VERSION
+              python3 -V
+              echo "$PWD"
+            } | sha256sum | cut -d' ' -f1
+          )
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+
+      - name: Cache source downloads
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: tewa-dl-v1-${{ steps.deps.outputs.id }}
+          restore-keys: |
+            tewa-dl-v1-
+
+      - name: Cache host tools and cross compiler
+        id: sdk
         uses: actions/cache@v4
         with:
           path: |
-            openwrt/dl
-            openwrt/.ccache
-          key: immortalwrt-bcmbca-${{ github.run_id }}
-          restore-keys: |
-            immortalwrt-bcmbca-
+            openwrt/staging_dir/host
+            openwrt/staging_dir/toolchain-*
+          key: tewa-tools-v1-ubuntu24-${{ runner.arch }}-${{ steps.deps.outputs.id }}
 
-      - name: Configure & build ImmortalWrt
+      - name: Cache compiler results
+        id: objects
+        uses: actions/cache@v4
+        with:
+          path: openwrt/.ccache
+          key: tewa-obj-v1-${{ steps.deps.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            tewa-obj-v1-${{ steps.deps.outputs.id }}-
+
+      - name: Prepare cached dependencies and fetch sources
+        working-directory: openwrt
+        env:
+          TOOLS_HIT: ${{ steps.sdk.outputs.cache-hit }}
         run: |
-          set -euxo pipefail
-          cd openwrt
-          cp configs/bcm685xx.config .config
-          echo "CONFIG_CCACHE=y" >> .config
-          make defconfig
+          set -euo pipefail
+          # 仅在工具链精确命中时消除全新 checkout 产生的虚假时间戳差异。
+          # 不伪造完成标记，不复用 target、内核或固件目录。
+          if [[ "$TOOLS_HIT" == true ]] && [[ -x staging_dir/host/bin/ccache ]] &&
+             compgen -G 'staging_dir/toolchain-*/stamp/.gcc_final_installed' >/dev/null &&
+             compgen -G 'staging_dir/host/stamp/.tools_compile*' >/dev/null; then
+            epoch=$(git log -1 --format=%ct)
+            find tools toolchain -type f -exec touch -d "@$epoch" {} +
+          fi
+          ccache -z
           make download -j8
-          make -j$(nproc) || make -j1 V=s
+
+      - name: Build ImmortalWrt
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Report cache use
+        if: always() && steps.deps.outcome == 'success'
+        working-directory: openwrt
+        env:
+          TOOLS_HIT: ${{ steps.sdk.outputs.cache-hit }}
+        run: |
+          {
+            echo "### 编译缓存"
+            echo "工具链精确命中 ${TOOLS_HIT:-false}"
+            echo '```'
+            if [[ -x staging_dir/host/bin/ccache ]]; then
+              staging_dir/host/bin/ccache -s
+            else
+              ccache -s
+            fi
+            du -sh dl .ccache staging_dir/host staging_dir/toolchain-* 2>/dev/null || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Collect & verify artifacts
         run: |
@@ -222,6 +300,7 @@ jobs:
           sha256sum $(ls -1 | grep -v '^SHA256SUMS') | tee SHA256SUMS.txt
           TAG="build-${{ github.run_number }}"
           gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
             --repo "${{ github.repository }}" \
             --title "BCM685xx TEWA-1108V Build #${{ github.run_number }}" \
             --notes "Automated pure-source build from crysister/bcm685xx-* repositories." \
