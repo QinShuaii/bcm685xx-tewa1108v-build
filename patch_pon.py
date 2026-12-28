@@ -32,6 +32,7 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
    - MINPKT0 = 0x60600e40, MAXPKT1 = 0x00000000 (stock slot2/3 values)
 7. 仅在 XG-PON 模式下按原厂初始化表设置 VIQ7 的 Credit 映射。
    实机验证时对照 xrdp/wan_status 的 dispcong 第二项、inploam 和 rx_ploam。
+8. XG-PON 先使能接收模块，再启用 VIQ6/7，记录初始化各阶段的队列与接收状态。
 """
 import sys
 from pathlib import Path
@@ -359,7 +360,94 @@ pre = r'''	if (enable && mode == BCM6856_XRDP_PON_XGPON) {
 			 readl_relaxed(disp + BCM6856_DSPTCHR_CRDT_CFG(13)));
 	}
 '''
+
+# XG-PON 按原厂 data_path_init_fiber 顺序启动。仅在上游仍为先开队列时应用。
+def patch_xgpon_start(source):
+    signature = "int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)\n{\n"
+    end = "\nEXPORT_SYMBOL_GPL(bcm6856_xrdp_pon_configure);"
+    if source.count(signature) != 1 or source.count(end) != 1:
+        raise RuntimeError("上游 PON 配置入口已变化，请复核启动顺序")
+    prefix, body = source.split(signature)
+    body, suffix = body.split(end)
+    reset = "\twritel_relaxed(0x000000ffU, rxw + BCM6856_BBH_RX_RXRSTRST);\n"
+    released = "\twritel_relaxed(0U, sdma1 + BCM6856_DMA_PTRRST);\n\twmb();\n"
+    limits = (
+        "\twritel_relaxed((128U << 10) | 16U, disp + BCM6856_DSPTCHR_Q_LIMITS(6));\n"
+        "\twritel_relaxed((32U << 10) | 8U, disp + BCM6856_DSPTCHR_Q_LIMITS(7));\n"
+    )
+    queues = (
+        "\tv = readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN);\n"
+        "\twritel_relaxed(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_VQ_EN);\n"
+    )
+    rx = "\twritel_relaxed(0x3U, rxw + BCM6856_BBH_RX_ENABLE);\n\twmb();\n"
+    unlock = "\n\tspin_unlock(&priv->tx_lock);\n\tspin_unlock_bh(&priv->hw_lock);\n"
+    steps = (reset, released, limits, queues, rx, unlock)
+    positions = [body.find(step) for step in steps]
+    if (any(body.count(step) != 1 for step in steps)
+            or positions != sorted(positions)
+            or body.count("BCM6856_DSPTCHR_VQ_EN") != 7
+            or body.count("BCM6856_BBH_RX_ENABLE") != 3):
+        raise RuntimeError("上游已调整队列、复位或接收使能，停止套用旧顺序")
+
+    helper = r'''/* 只读限额和 Credit，避免触碰 BBH 读清计数器。 */
+struct tewa_rx_sample {
+	u32 lim6, lim7, bbh_credit, rx_en, vq_en;
+};
+
+static void tewa_rx_sample_read(struct tewa_rx_sample *s,
+				void __iomem *disp, void __iomem *rxw)
+{
+	s->rx_en = readl(rxw + BCM6856_BBH_RX_ENABLE);
+	s->vq_en = readl(disp + BCM6856_DSPTCHR_VQ_EN);
+	s->lim6 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
+	s->lim7 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+	s->bbh_credit = readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT);
+}
+
+'''
+    decl = r'''	const bool xgpon = mode == BCM6856_XRDP_PON_XGPON;
+	struct tewa_rx_sample samples[5] = {};
+'''
+    # 重配时可能有遗留的使能位。仅在必要时关闭 WAN 两个队列。
+    before = r'''	if (xgpon) {
+		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
+		if (v & (BIT(6) | BIT(7)))
+			writel(v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_VQ_EN);
+		tewa_rx_sample_read(&samples[0], disp, rxw);
+	}
+'''
+    body = body.replace(reset, before + reset)
+    for n, pos in enumerate((released, limits), 1):
+        body = body.replace(pos, pos + f"\tif (xgpon)\n\t\ttewa_rx_sample_read(&samples[{n}], disp, rxw);\n")
+    body = body.replace(queues, "\tif (!xgpon) {\n" + queues.replace("\t", "\t\t") + "\t}\n")
+    body = body.replace("/* 8. Enable BBH_RX_WAN last */", "/* 8. XG-PON 先启用 BBH_RX_WAN，再开 VIQ6/7。 */")
+    body = body.replace(rx, rx + r'''	if (xgpon) {
+		/* 回读同一设备，确保写入到达后再向分发器请求使能。 */
+		tewa_rx_sample_read(&samples[3], disp, rxw);
+		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
+		writel(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_VQ_EN);
+		tewa_rx_sample_read(&samples[4], disp, rxw);
+	}
+''')
+    body = body.replace(unlock, unlock + r'''
+	if (xgpon) {
+		static const char * const phase[] = {
+			"pre-reset", "post-reset", "post-limits", "rx-on", "viq-on"
+		};
+
+		for (i = 0; i < ARRAY_SIZE(samples); i++)
+			dev_info(priv->dev, "PON RX %s RX_EN=%08x VQ_EN=%08x "
+				 "LIM6=%08x LIM7=%08x BBH_CREDIT=%08x\n",
+				 phase[i], samples[i].rx_en, samples[i].vq_en,
+				 samples[i].lim6, samples[i].lim7, samples[i].bbh_credit);
+	}
+''')
+    return prefix + helper + signature + decl + body + end + suffix
+
+
+xrdp = patch_xgpon_start(xrdp)
 xrdp = insert_before(xrdp, entry, pre)
+print("[OK] XG-PON BBH_RX_WAN -> VIQ6/7，已加入五阶段 Credit 采样")
 
 # 偏移、队列步长和字段宽度核对自原厂 rdpa.ko 的 DSPTCHR 寄存器表及 getter。
 debug_path = xrdp_path.with_name("bcm6856_debug.c")
