@@ -30,11 +30,11 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
      dispatch; stock enables it before PLOAM_EN / USER_PRIORITY3_EN / NO_CHECK)
    - SDMACFG = 0x00002020 (stock channel-6 SDMA table entry {0x00,0x20,0x16})
    - MINPKT0 = 0x60600e40, MAXPKT1 = 0x00000000 (stock slot2/3 values)
-7. 仅在 XG-PON 模式下按原厂初始化表设置 VIQ7 的 Credit 映射。
-   实机验证时对照 xrdp/wan_status 的 dispcong 第二项、inploam 和 rx_ploam。
-8. XG-PON 先使能接收模块，再启用 VIQ6/7，记录初始化各阶段的队列与接收状态。
+7. XG-PON 优先复用已核实空闲的 CFE 专用队列 13，否则保留原厂 Linux 队列 7。
+   实机核对 DISPVIQ、对应队列的 bf_in、dispcong 第二项、inploam 和 rx_ploam。
+8. XG-PON 先使能接收模块，再启用普通和专用队列，记录各阶段的队列与接收状态。
 9. 启动服务同步配置时，若 auto 已在 XG-PON O2 同步且发射关闭，跳过重复模式写入。
-10. 仅在 XG-PON 模式按原厂配置 VIQ6/7 的公共池和保障池上限，保留 Credit 计数。
+10. 使用 VIQ13 时保留其已有配置，回退到 VIQ7 时沿用 build-15 的限额。
 """
 import sys
 from pathlib import Path
@@ -325,17 +325,14 @@ new_max1 = "\twritel_relaxed(0x00000000U, rxw + BCM6856_BBH_RX_MAXPKT1);"
 assert old_max1 in xrdp, "MAXPKT1 write not found in bcm6856_xrdp_main.c"
 xrdp = xrdp.replace(old_max1, new_max1, 1)
 
-# 原厂 dispatcher_reorder_init 中 VIQ6 和 VIQ7 的高 16 位分别为 2 和 3。
-# 限定匹配 VIQ7 的整条写入，避免误改同样使用 crdt0 的 VIQ6。
+# 只有走原来的 VIQ7 时才改写其映射，避免两个队列都指向 PON 专用目标。
 old_crdt7 = (
     "\twritel_relaxed((crdt0 & 0xffff0000U) | 0x2dU,\n"
     "\t\t       disp + BCM6856_DSPTCHR_CRDT_CFG(7));"
 )
-new_crdt7 = (
-    "\twritel_relaxed(mode == BCM6856_XRDP_PON_XGPON ? 0x0003002dU :\n"
-    "\t\t       ((crdt0 & 0xffff0000U) | 0x2dU),\n"
-    "\t\t       disp + BCM6856_DSPTCHR_CRDT_CFG(7));"
-)
+new_crdt7 = r'''	if (excl_q == 7U)
+		writel_relaxed(xgpon ? 0x0003002dU : ((crdt0 & 0xffff0000U) | 0x2dU),
+			       disp + BCM6856_DSPTCHR_CRDT_CFG(7));'''
 if xrdp.count(old_crdt7) != 1 or xrdp.count("BCM6856_DSPTCHR_CRDT_CFG(7)") != 1:
     raise RuntimeError("VIQ7 写入位置发生变化，请复核上游 XRDP 驱动")
 xrdp = xrdp.replace(old_crdt7, new_crdt7, 1)
@@ -392,9 +389,36 @@ def patch_xgpon_start(source):
             or body.count("BCM6856_BBH_RX_ENABLE") != 3):
         raise RuntimeError("上游已调整队列、复位或接收使能，停止套用旧顺序")
 
-    helper = r'''/* 只读限额和 Credit，避免触碰 BBH 读清计数器。 */
+    helper = r'''/* BCM6856 XRDP_CFE2 的专用队列为 BBH_ID_PON + BBH_ID_NUM。
+ * 仅接管已有映射和独立空描述符的 VIQ13，不重建空闲链表或改写共享池。
+ */
+static bool tewa_cfe_viq13_idle(void __iomem *disp)
+{
+	u32 i, head;
+
+	if ((readl(disp + BCM6856_DSPTCHR_VQ_EN) & BIT(13)) ||
+	    readl(disp + BCM6856_DSPTCHR_CRDT_CFG(13)) != 0x0003002dU ||
+	    readl(disp + BCM6856_DSPTCHR_CRDT_CFG(7)) != 0x0003001fU ||
+	    readl(disp + BCM6856_DSPTCHR_Q_LIMITS(13)) != 0x000013a1U ||
+	    readl(disp + BCM6856_DSPTCHR_Q_COHRENCY(13)) != 0x400U ||
+	    (readl(disp + BCM6856_DSPTCHR_Q_DEST) & BIT(13)) ||
+	    !(readl(disp + BCM6856_DSPTCHR_MASK_DLY_Q) & BIT(13)) ||
+	    (readl(disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q) & BIT(13)))
+		return false;
+	head = readl(disp + BCM6856_DSPTCHR_QDES_HEAD(13));
+	if (head != 13U || readl(disp + BCM6856_DSPTCHR_QDES_TAIL(13)) != head ||
+	    readl(disp + BCM6856_DSPTCHR_QDES_HEAD(13) + 4) !=
+	    readl(disp + BCM6856_DSPTCHR_QDES_HEAD(13) + 8))
+		return false;
+	for (i = 0; i < 8; i++)
+		if (readl(disp + BCM6856_DSPTCHR_MASK_MSK_Q(i)) & BIT(13))
+			return false;
+	return (readl(disp + BCM6856_DSPTCHR_MASK_MSK_Q(1)) & 0x3fU) == 0x3fU;
+}
+
+/* 只读限额和 Credit，避免触碰 BBH 读清计数器。 */
 struct tewa_rx_sample {
-	u32 lim6, lim7, bbh_credit, rx_en, vq_en;
+	u32 lim6, lim7, lim13, bbh_credit, rx_en, vq_en;
 };
 
 static void tewa_rx_sample_read(struct tewa_rx_sample *s,
@@ -404,13 +428,60 @@ static void tewa_rx_sample_read(struct tewa_rx_sample *s,
 	s->vq_en = readl(disp + BCM6856_DSPTCHR_VQ_EN);
 	s->lim6 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
 	s->lim7 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+	s->lim13 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(13));
 	s->bbh_credit = readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT);
 }
 
 '''
     decl = r'''	const bool xgpon = mode == BCM6856_XRDP_PON_XGPON;
+	u32 excl_q = 7U, wan_mask = BIT(6) | BIT(7);
 	struct tewa_rx_sample samples[5] = {};
 '''
+    # 先撤销上次由本驱动接管的 VIQ13。禁用路径可能传入 NONE，不能用新模式判断。
+    lock = "\tspin_lock(&priv->tx_lock);\n"
+    route = "\twritel_relaxed(0x00000706U, rxw + BCM6856_BBH_RX_DISPVIQ);"
+    if (body.count(lock) != 1 or body.count(route) != 1
+            or body.count("BCM6856_BBH_RX_DISPVIQ") != 1
+            or body.count("v | BIT(6) | BIT(7)") != 4
+            or body.count("BCM6856_DSPTCHR_Q_COHRENCY(7)") != 1):
+        raise RuntimeError("上游 PON 队列路由已变化，请复核专用队列布局")
+    body = body.replace(lock, lock + r'''
+	if (priv->pon_configured && priv->pon_mode == BCM6856_XRDP_PON_XGPON &&
+	    readl(rxw + BCM6856_BBH_RX_DISPVIQ) == 0x0d06U) {
+		writel(0U, rxw + BCM6856_BBH_RX_ENABLE);
+		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
+		writel(v & ~(BIT(6) | BIT(13)), disp + BCM6856_DSPTCHR_VQ_EN);
+		v = readl(disp + BCM6856_DSPTCHR_MASK_MSK_Q(1));
+		writel(v & ~BIT(13), disp + BCM6856_DSPTCHR_MASK_MSK_Q(1));
+	}
+''', 1)
+    body = body.replace(route, r'''	if (xgpon && tewa_cfe_viq13_idle(disp)) {
+		excl_q = 13U;
+		wan_mask = BIT(6) | BIT(13);
+	}
+	writel_relaxed((excl_q << 8) | 6U, rxw + BCM6856_BBH_RX_DISPVIQ);''', 1)
+    # 复用 VIQ13 时不分配或改写 VIQ7 的描述符、限额、Credit 及 coherency。
+    def edit(old, new, count=1):
+        nonlocal body
+        if body.count(old) != count:
+            raise RuntimeError(f"上游队列初始化位置变化：{old!r}")
+        body = body.replace(old, new)
+
+    edit("BCM6856_DSPTCHR_QDES_HEAD(7)", "BCM6856_DSPTCHR_QDES_HEAD(excl_q)", 2)
+    edit("BCM6856_DSPTCHR_QDES_TAIL(7)", "BCM6856_DSPTCHR_QDES_TAIL(excl_q)")
+    edit("i = 6U; i <= 7U; i++", "i = 6U; i <= (excl_q == 7U ? 7U : 6U); i++")
+    edit("\twritel_relaxed(cohr0, disp + BCM6856_DSPTCHR_Q_COHRENCY(7));",
+         "\tif (excl_q == 7U)\n\t\twritel_relaxed(cohr0, disp + BCM6856_DSPTCHR_Q_COHRENCY(7));")
+    edit("v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_Q_DEST", "v & ~wan_mask, disp + BCM6856_DSPTCHR_Q_DEST")
+    edit("if (v & 0x3fU)\n\t\t\twritel_relaxed(v | BIT(6) | BIT(7),",
+         "if (v & 0x3fU)\n\t\t\twritel_relaxed(v | BIT(6) | ((excl_q == 7U || i == 1U) ? BIT(excl_q) : 0U),")
+    edit("if (v & 0x3fU)\n\t\twritel_relaxed(v | BIT(6) | BIT(7),",
+         "if (v & 0x3fU)\n\t\twritel_relaxed(v | BIT(6) | (excl_q == 7U ? BIT(7) : 0U),", 2)
+    edit("qdes7", "qdes_excl", 5)
+    edit("VIQ 6/7 FLL head empty", "WAN VIQ FLL head empty")
+    edit("VIQ 6 & 7 delta ONLY", "WAN VIQ delta ONLY")
+    edit("DSPTCHR VIQ6/7 active", "DSPTCHR VIQ6/%u active")
+    edit("\t\t mode);\n\treturn 0;", "\t\t mode, excl_q);\n\treturn 0;")
     # 重配时可能有遗留的使能位。仅在必要时关闭 WAN 两个队列。
     before = r'''	if (xgpon) {
 		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
@@ -429,20 +500,22 @@ static void tewa_rx_sample_read(struct tewa_rx_sample *s,
 		v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
 		writel((v & 0xfff00000U) | (8U << 10) | 0x3ffU,
 		       disp + BCM6856_DSPTCHR_Q_LIMITS(6));
-		v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
-		writel((v & 0xfff00000U) | (16U << 10) | 0x3ffU,
-		       disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+		if (excl_q == 7U) {
+			v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+			writel((v & 0xfff00000U) | (16U << 10) | 0x3ffU,
+			       disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+		}
 		tewa_rx_sample_read(&samples[2], disp, rxw);
 	} else {
 ''' + limits.replace("\t", "\t\t") + "\t}\n"
     body = body.replace(limits, new_limits, 1)
     body = body.replace(queues, "\tif (!xgpon) {\n" + queues.replace("\t", "\t\t") + "\t}\n")
-    body = body.replace("/* 8. Enable BBH_RX_WAN last */", "/* 8. XG-PON 先启用 BBH_RX_WAN，再开 VIQ6/7。 */")
+    body = body.replace("/* 8. Enable BBH_RX_WAN last */", "/* 8. XG-PON 先启用 BBH_RX_WAN，再开 WAN 队列。 */")
     body = body.replace(rx, rx + r'''	if (xgpon) {
 		/* 回读同一设备，确保写入到达后再向分发器请求使能。 */
 		tewa_rx_sample_read(&samples[3], disp, rxw);
 		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
-		writel(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_VQ_EN);
+		writel((v & ~BIT(7)) | wan_mask, disp + BCM6856_DSPTCHR_VQ_EN);
 		tewa_rx_sample_read(&samples[4], disp, rxw);
 	}
 ''')
@@ -454,9 +527,10 @@ static void tewa_rx_sample_read(struct tewa_rx_sample *s,
 
 		for (i = 0; i < ARRAY_SIZE(samples); i++)
 			dev_info(priv->dev, "PON RX %s RX_EN=%08x VQ_EN=%08x "
-				 "LIM6=%08x LIM7=%08x BBH_CREDIT=%08x\n",
+				 "LIM6=%08x LIM7=%08x LIM13=%08x BBH_CREDIT=%08x EXCL=%u\n",
 				 phase[i], samples[i].rx_en, samples[i].vq_en,
-				 samples[i].lim6, samples[i].lim7, samples[i].bbh_credit);
+				 samples[i].lim6, samples[i].lim7, samples[i].lim13,
+				 samples[i].bbh_credit, excl_q);
 	}
 ''')
     return prefix + helper + signature + decl + body + end + suffix
@@ -464,8 +538,7 @@ static void tewa_rx_sample_read(struct tewa_rx_sample *s,
 
 xrdp = patch_xgpon_start(xrdp)
 xrdp = insert_before(xrdp, entry, pre)
-print("[OK] XG-PON BBH_RX_WAN -> VIQ6/7，已加入五阶段 Credit 采样")
-print("[OK] XG-PON VIQ6/7 限额低 20 位为 0x023ff 和 0x043ff，保留高 12 位")
+print("[OK] XG-PON 普通队列 6，按启动布局选择专用队列 13 或 7，五阶段采样")
 
 # 偏移、队列步长和字段宽度核对自原厂 rdpa.ko 的 DSPTCHR 寄存器表及 getter。
 debug_path = xrdp_path.with_name("bcm6856_debug.c")
@@ -512,7 +585,7 @@ debug_path.write_text(debug, encoding="utf-8")
 print("[OK] XRDP 启动前状态和只读队列诊断已加入")
 
 xrdp_path.write_text(xrdp, encoding="utf-8")
-print("[OK] XG-PON VIQ7 CRDT_CFG=0x0003002d")
+print("[OK] XG-PON 专用队列目标 0x0003002d")
 print("[OK] Patched bcm6856_xrdp_main.c (BBH_RX_WAN EXCLQCFG=0x00300003, SDMACFG=0x2020)")
 
 
