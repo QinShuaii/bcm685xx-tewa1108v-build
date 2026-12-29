@@ -32,7 +32,106 @@ def fixtures():
     return cases
 
 
-def harness(bob, ngpon):
+def latch_test(main, ngpon):
+    """直接测试候选 C 逻辑。用桩函数代替硬件，模拟不同到达顺序。"""
+    def cut(src, start, end):
+        pos = src.index(start)
+        return src[pos:src.index(end, pos)]
+    helper = cut(ngpon, "static void tewa_latch_tx_fault_locked(", "void bcm6856_pon_ngpon_stop(")
+    stop = cut(ngpon, "void bcm6856_pon_ngpon_stop(", "memzero_explicit(pon->mac.ploam_ik")
+    tail = cut(stop, "tewa_latch_tx_fault_locked(pon,", "\n")
+    worker = cut(main, "static void bcm6856_pon_mac_irq_work_fn(", "static void bcm6856_pon_epon_poll_work_fn(")
+    if (stop.rindex("synchronize_irq(") > stop.index(tail) or
+            worker.index("bcm6856_pon_take_tx_fault_locked(") > worker.index("bcm6856_pon_ngpon_rx_ploam(")):
+        raise ValueError("保护锁存顺序异常")
+    store = cut(main, "static ssize_t laser_tx_allow_store(", "static struct kobj_attribute attr_laser_tx_allow")
+    action = cut(store, "if (allow && bcm6856_pon_take_tx_fault_locked", "\n\tmutex_unlock")
+    rx = cut(ngpon, "void bcm6856_pon_ngpon_rx_ploam(", "\n}\n") + "\n}\n"
+    return r'''
+struct bcm6856_pon_dev {
+    struct { bool rogue_latched, rogue_onu; } bob;
+    struct { u32 laser_inhibit_mask, hw_mode; } mac;
+    unsigned safety_trips, mac_irq_pending, logs, dispatched, writes, enable_requests;
+    int state;
+    bool safe, off, inject;
+    char laser_interlock_reason[64];
+};
+#define PON_LASER_INH_FAULT_ROGUE BIT(7)
+#define BCM6856_PON_MODE_XGPON 2
+#define BCM6856_PON_MODE_GPON 1
+#define GPON_PLOAMD_DISABLE_SN 6
+#define XGPON_PLOAMD_DISABLE_SN 6
+#define atomic_read(p) (*(p))
+static unsigned atomic_fetch_andnot(unsigned mask, unsigned *p) {
+    unsigned old = *p; *p &= ~mask; return old;
+}
+static unsigned atomic_xchg(unsigned *p, unsigned v) {
+    unsigned old = *p; *p = v; return old;
+}
+#define strscpy(dst, src, n) snprintf(dst, n, "%s", src)
+#define ngpon_regs_safe(p) ((p)->safe && (p)->mac.hw_mode == 2)
+#define gpon_regs_safe(p) ((p)->safe && (p)->mac.hw_mode == 1)
+#define ngpon_set_tx_enable(p, on) do { if (on) abort(); (p)->writes++; } while (0)
+#define gpon_set_tx_enable(p, on, rng) ngpon_set_tx_enable(p, on)
+#define bcm6856_pon_bob_force_laser_off(p) ((p)->off = true)
+#define bcm6856_pon_sync_laser_gate_locked(p) ((void)0)
+#define bcm6856_pon_apply_carrier_locked(p, up, speed) ((void)0)
+#define bcm6856_pon_log_event(p, ...) ((p)->logs++)
+#define ngpon_rx_ploam_xgpon(p, d, n) ((p)->dispatched++)
+#define ngpon_rx_ploam_gpon(p, d, n) ((p)->dispatched++)
+static int bcm6856_pon_bob_set_tx_allow(struct bcm6856_pon_dev *p, bool allow) {
+    p->enable_requests += allow;
+    p->off = !allow;
+    if (p->inject) p->mac_irq_pending |= MAC_IRQ_NGPON_ROGUE | NGPON_TX_IRQ1_ROG_LEN;
+    return 0;
+}
+''' + helper + rx + r'''
+static int request(struct bcm6856_pon_dev *pon, bool allow) {
+    int ret;
+    ''' + action + r'''
+    return ret;
+}
+static void stop(struct bcm6856_pon_dev *pon) {
+    pon->safe = false;
+    ''' + tail + r'''
+}
+static void check_latch(void) {
+    for (unsigned mode=1; mode<=2; mode++) {
+        const unsigned f = mode == 2 ? MAC_IRQ_NGPON_ROGUE | NGPON_TX_IRQ1_ROG_DIF :
+                                       MAC_IRQ_GPON_ROGUE | GPON_TX_IRQ2_ROG_LVL;
+        struct bcm6856_pon_dev p = {.safe=true, .mac.hw_mode=mode};
+        u8 msg[40] = {0};
+        unsigned ordinary = MAC_IRQ_NGPON_RX_SYNC | MAC_IRQ_PLOAM_RX;
+        p.mac_irq_pending = ordinary;
+        bcm6856_pon_ngpon_rx_ploam(&p,msg,sizeof(msg));
+        if (p.dispatched!=1 || p.mac_irq_pending!=ordinary || p.logs) abort();
+        p.mac_irq_pending |= f;
+        bcm6856_pon_ngpon_rx_ploam(&p,msg,sizeof(msg));
+        if (p.dispatched!=1 || !p.off || !p.bob.rogue_latched ||
+            p.mac_irq_pending!=ordinary || p.logs!=1 || p.writes!=1) abort();
+        msg[mode]=6;
+        bcm6856_pon_ngpon_rx_ploam(&p,msg,1);
+        if (p.dispatched!=1) abort();
+        bcm6856_pon_ngpon_rx_ploam(&p,msg,sizeof(msg));
+        if (p.dispatched!=2 || request(&p,true)!=-EPERM || p.enable_requests) abort();
+        if (request(&p,false) || !p.off) abort();
+        stop(&p);
+        if (p.logs!=1 || p.safety_trips!=1 || p.mac_irq_pending) abort();
+        p=(struct bcm6856_pon_dev){.safe=true,.mac.hw_mode=mode,.mac_irq_pending=f|ordinary};
+        stop(&p);
+        if (p.writes || p.logs!=1 || !p.off || !p.bob.rogue_latched || p.mac_irq_pending) abort();
+        if (!bcm6856_pon_take_tx_fault_locked(&p) || p.logs!=1) abort();
+        p=(struct bcm6856_pon_dev){.safe=true,.mac.hw_mode=mode,.mac_irq_pending=f};
+        if (request(&p,true)!=-EPERM || p.enable_requests || !p.off || p.logs!=1) abort();
+    }
+    struct bcm6856_pon_dev t = {.inject=true};
+    if (request(&t,true)!=-EPERM || !t.off || t.logs!=1 || t.enable_requests!=1) abort();
+    if (request(&t,true)!=-EPERM || t.enable_requests!=1 || !t.bob.rogue_latched) abort();
+}
+'''
+
+
+def harness(bob, ngpon, main):
     parser = bob[bob.index("static int parse_hex_byte"):bob.index("static int read_nvmem_blob")]
     flags = "\n".join(re.findall(
         r"^#define (?:MAC_IRQ_\w+|(?:N?GPON_TX_IRQ[12]_ROG_\w+))\s+BIT\(\d+\)$",
@@ -76,7 +175,7 @@ static u32 crc32_le(u32 crc, const u8 *p, size_t n) {
     }
     return crc;
 }
-''' + parser + "\n" + flags + r'''
+''' + parser + "\n" + flags + "\n" + latch_test(main, ngpon) + r'''
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
     FILE *f = fopen(argv[1], "rb");
@@ -91,6 +190,7 @@ int main(int argc, char **argv) {
             (bcm6856_pon_bob_validate_cal_blob(buf,sizeof(buf))==0) != expect) return 4;
     }
     fclose(f);
+    check_latch();
     for (unsigned i=0; i<16; i++) {
         unsigned ism = ((i & 3) << 12) | 7, isr2 = ((i >> 2) << 23) | 7;
         unsigned pending = MAC_IRQ_PLOAM_RX;
@@ -111,15 +211,16 @@ int main(int argc, char **argv) {
 def verify(kmod):
     bob = (kmod / "bcm6856_pon_bob.c").read_text(encoding="utf-8")
     ngpon = (kmod / "bcm6856_pon_ngpon.c").read_text(encoding="utf-8")
+    main = (kmod / "bcm6856_pon_main.c").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         cfile, exe, data = folder/"test.c", folder/"test", folder/"cases"
-        cfile.write_text(harness(bob, ngpon), encoding="utf-8")
+        cfile.write_text(harness(bob, ngpon, main), encoding="utf-8")
         data.write_bytes(b"".join(bytes([valid]) + blob.ljust(8192, b"\xff")
                                   for valid, blob in fixtures()))
         subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", str(cfile), "-o", str(exe)], check=True)
         subprocess.run([str(exe), str(data)], check=True)
-        print("[OK] 校准解析正反例及 16 组保护中断组合验证通过")
+        print("[OK] 校准解析、16 组中断组合、停机锁存和发射请求时序测试通过")
 
 
 if __name__ == "__main__":

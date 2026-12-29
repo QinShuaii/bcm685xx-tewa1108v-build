@@ -39,7 +39,7 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
 import sys
 from pathlib import Path
 
-from patch_pon_diag import patch_cal_header, patch_rogue_irq
+from patch_pon_diag import patch_cal_header, patch_irq_latch, patch_rogue_irq
 
 KMOD = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("openwrt/feeds/bcm685xx/bcm6856-pon/kmod")
 assert KMOD.is_dir(), f"Missing {KMOD}"
@@ -207,7 +207,7 @@ new_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (0x82d95800, first 0x80 bytes
 \t}"""
 assert old_dbg_xrdp in main, "dbg_xrdp_wan BBH_RX_WAN block not found in bcm6856_pon_main.c"
 main = main.replace(old_dbg_xrdp, new_dbg_xrdp, 1)
-main_path.write_text(main, encoding="utf-8")
+# 主驱动与中断处理文件完成联合检查后再写入。
 print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger + NGPON_RX/BBH_RX_WAN debugfs)")
 
 # 4. Patch bcm6856_pon_ngpon.c: align NGPON_RX PLOAM filter registers with stock ngponstack.ko
@@ -286,6 +286,10 @@ assert old_rcvr_en in ngpon, "RCVRCFG RX_EN expression not found in bcm6856_pon_
 ngpon = ngpon.replace(old_rcvr_en, new_rcvr_en)
 
 ngpon = patch_rogue_irq(ngpon)
+header_path = KMOD / "bcm6856_pon.h"
+ngpon, main, header = patch_irq_latch(ngpon, main, header_path.read_text(encoding="utf-8"))
+header_path.write_text(header, encoding="utf-8")
+main_path.write_text(main, encoding="utf-8")
 ngpon_path.write_text(ngpon, encoding="utf-8")
 print("[OK] Patched bcm6856_pon_ngpon.c (PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62, RCVRCFG.TMF_EN=1, O7 filters)")
 
