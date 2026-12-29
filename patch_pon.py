@@ -580,7 +580,11 @@ diag = r'''	seq_printf(s, "PON_CONG status=%08x in_lo=%08x in_hi=%08x out_lo=%08
 	}
 
 '''
-debug = insert_before(debug, anchor, diag)
+from patch_runner import DIAG, patch_driver, patch_runner
+
+patch_runner(KMOD.parents[1] / "bcm6856-rnr-offload/runner")
+xrdp = patch_driver(xrdp)
+debug = insert_before(debug, anchor, diag + DIAG)
 debug_path.write_text(debug, encoding="utf-8")
 print("[OK] XRDP 启动前状态和只读队列诊断已加入")
 
