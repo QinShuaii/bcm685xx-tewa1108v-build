@@ -39,6 +39,8 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
 import sys
 from pathlib import Path
 
+from patch_pon_diag import patch_cal_header, patch_rogue_irq
+
 KMOD = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("openwrt/feeds/bcm685xx/bcm6856-pon/kmod")
 assert KMOD.is_dir(), f"Missing {KMOD}"
 
@@ -111,6 +113,7 @@ new_interlock = "\tif (pon->bob.los || (!pon->bob.p80_valid && pon->bob.los_gpio
 assert old_poll in bob, "poll_ddm block not found in bcm6856_pon_bob.c"
 assert old_interlock in bob, "interlock los check not found in bcm6856_pon_bob.c"
 bob = bob.replace(old_poll, new_poll, 1).replace(old_interlock, new_interlock, 1)
+bob = patch_cal_header(bob)
 bob_path.write_text(bob, encoding="utf-8")
 print("[OK] Patched bcm6856_pon_bob.c (GN28L97B Page 0x80[0xA6] RX_LOS + TEWA-1108V los_gpio guard)")
 
@@ -282,6 +285,7 @@ new_rcvr_en = "NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_
 assert old_rcvr_en in ngpon, "RCVRCFG RX_EN expression not found in bcm6856_pon_ngpon.c"
 ngpon = ngpon.replace(old_rcvr_en, new_rcvr_en)
 
+ngpon = patch_rogue_irq(ngpon)
 ngpon_path.write_text(ngpon, encoding="utf-8")
 print("[OK] Patched bcm6856_pon_ngpon.c (PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62, RCVRCFG.TMF_EN=1, O7 filters)")
 

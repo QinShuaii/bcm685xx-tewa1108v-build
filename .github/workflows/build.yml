@@ -164,6 +164,7 @@ jobs:
           ./scripts/feeds install -a
           cd ..
           python3 builder/patch_pon.py
+          python3 builder/test_pon_diag.py
 
       - name: Configure firmware and identify build dependencies
         id: deps
