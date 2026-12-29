@@ -33,6 +33,7 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
 7. 仅在 XG-PON 模式下按原厂初始化表设置 VIQ7 的 Credit 映射。
    实机验证时对照 xrdp/wan_status 的 dispcong 第二项、inploam 和 rx_ploam。
 8. XG-PON 先使能接收模块，再启用 VIQ6/7，记录初始化各阶段的队列与接收状态。
+9. 启动服务同步配置时，若 auto 已在 XG-PON O2 同步且发射关闭，跳过重复模式写入。
 """
 import sys
 from pathlib import Path
@@ -496,3 +497,68 @@ print("[OK] XRDP 启动前状态和只读队列诊断已加入")
 xrdp_path.write_text(xrdp, encoding="utf-8")
 print("[OK] XG-PON VIQ7 CRDT_CFG=0x0003002d")
 print("[OK] Patched bcm6856_xrdp_main.c (BBH_RX_WAN EXCLQCFG=0x00300003, SDMACFG=0x2020)")
+
+
+# 启动服务显式传入标志，普通 apply、手动重载和显式模式切换保留原行为。
+def replace_once(text, old, new, label):
+    if text.count(old) != 1:
+        raise RuntimeError(f"{label} 已变更，请复核上游是否已修复重复初始化")
+    return text.replace(old, new, 1)
+
+
+def patch_startup(files):
+    init_path = files / "etc/init.d/bcm6856-pon"
+    ctl_path = files / "usr/sbin/bcm6856-pon-ctl"
+    uc_path = files / "usr/share/ucode/bcm6856/pon.uc"
+    init = replace_once(
+        init_path.read_text(encoding="utf-8"),
+        '"$PON_CTL" apply --no-laser ',
+        '"$PON_CTL" apply --no-laser --boot-sync ',
+        "PON start_service",
+    )
+    ctl = replace_once(
+        ctl_path.read_text(encoding="utf-8"),
+        "pon.apply_config({ no_laser: has_flag('--no-laser') })",
+        "pon.apply_config({ no_laser: has_flag('--no-laser'), boot_sync: has_flag('--boot-sync') })",
+        "PON apply",
+    )
+    uc = uc_path.read_text(encoding="utf-8")
+    # 所有条件均需明确成立。判断时只读状态，绝不替代原有的关光和配置同步。
+    helper = """function keep_synced_auto(opts, cfg, target_mode) {
+	if (opts.boot_sync !== true || opts.no_laser !== true ||
+	    cfg.enabled !== '1' || cfg.laser_tx_enable !== '0' ||
+	    cfg.mode !== 'auto' || target_mode !== 'auto')
+		return false;
+
+	let st = parse_kv(read_str(SYS_PON + '/status'));
+	if (st.enabled !== 1 || st.mode !== 'auto' || st.active_mode !== 'xgpon' ||
+	    st.state !== 'O2' || st.registered !== 0 || st.o7_emergency_stop !== 0 ||
+	    st.laser_tx_allow !== 0 || st.laser_tx_enabled !== 0 ||
+	    st.los !== 0 || st.lof !== 0 || st.mac_clocked !== 1 ||
+	    st.serdes_pll_lock !== 1)
+		return false;
+
+	let mac = parse_kv(read_str(SYS_PON + '/mac_status'));
+	return mac.hw_active === 1 && mac.hw_mode === 'xgpon' &&
+	       mac.mac_regs_safe === 1 && mac.rx_frame_sync === 1;
+}
+
+"""
+    uc = insert_before(uc, "export function apply_config(opts) {", helper)
+    uc = replace_once(
+        uc,
+        "\t\tif (write_sysfs_if_present('mode', target_mode) === true)\n",
+        """		if (keep_synced_auto(opts, cfg, target_mode)) {
+			applied.mode = target_mode;
+			applied.mode_preserved = true;
+			log_event('mode_preserved', 'auto xgpon O2 sync retained', 'info', 'pon-ctl');
+		} else if (write_sysfs_if_present('mode', target_mode) === true)
+""",
+        "PON mode 写入",
+    )
+    for path, text in ((init_path, init), (ctl_path, ctl), (uc_path, uc)):
+        path.write_text(text, encoding="utf-8")
+    print("[OK] 启动时保留已同步、激光关闭的 XG-PON 自动模式")
+
+
+patch_startup(KMOD.parent / "files")
