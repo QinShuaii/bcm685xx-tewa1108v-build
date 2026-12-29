@@ -34,6 +34,7 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
    实机验证时对照 xrdp/wan_status 的 dispcong 第二项、inploam 和 rx_ploam。
 8. XG-PON 先使能接收模块，再启用 VIQ6/7，记录初始化各阶段的队列与接收状态。
 9. 启动服务同步配置时，若 auto 已在 XG-PON O2 同步且发射关闭，跳过重复模式写入。
+10. 仅在 XG-PON 模式按原厂配置 VIQ6/7 的公共池和保障池上限，保留 Credit 计数。
 """
 import sys
 from pathlib import Path
@@ -386,6 +387,7 @@ def patch_xgpon_start(source):
     positions = [body.find(step) for step in steps]
     if (any(body.count(step) != 1 for step in steps)
             or positions != sorted(positions)
+            or body.count("BCM6856_DSPTCHR_Q_LIMITS(") != 2
             or body.count("BCM6856_DSPTCHR_VQ_EN") != 7
             or body.count("BCM6856_BBH_RX_ENABLE") != 3):
         raise RuntimeError("上游已调整队列、复位或接收使能，停止套用旧顺序")
@@ -418,8 +420,22 @@ static void tewa_rx_sample_read(struct tewa_rx_sample *s,
 	}
 '''
     body = body.replace(reset, before + reset)
-    for n, pos in enumerate((released, limits), 1):
-        body = body.replace(pos, pos + f"\tif (xgpon)\n\t\ttewa_rx_sample_read(&samples[{n}], disp, rxw);\n")
+    body = body.replace(released, released + "\tif (xgpon)\n\t\ttewa_rx_sample_read(&samples[1], disp, rxw);\n")
+
+    # rdpa.ko 的 dispatcher_reorder_init 使用 (cmn_max, gurntd_max)
+    # (1023, 8) 和 (1023, 16)。队列仍关闭时读改写，不改全局池或其他队列。
+    new_limits = r'''	if (xgpon) {
+		/* [31:20] Credit 计数，[19:10] 保障上限，[9:0] 公共上限。 */
+		v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
+		writel((v & 0xfff00000U) | (8U << 10) | 0x3ffU,
+		       disp + BCM6856_DSPTCHR_Q_LIMITS(6));
+		v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+		writel((v & 0xfff00000U) | (16U << 10) | 0x3ffU,
+		       disp + BCM6856_DSPTCHR_Q_LIMITS(7));
+		tewa_rx_sample_read(&samples[2], disp, rxw);
+	} else {
+''' + limits.replace("\t", "\t\t") + "\t}\n"
+    body = body.replace(limits, new_limits, 1)
     body = body.replace(queues, "\tif (!xgpon) {\n" + queues.replace("\t", "\t\t") + "\t}\n")
     body = body.replace("/* 8. Enable BBH_RX_WAN last */", "/* 8. XG-PON 先启用 BBH_RX_WAN，再开 VIQ6/7。 */")
     body = body.replace(rx, rx + r'''	if (xgpon) {
@@ -449,6 +465,7 @@ static void tewa_rx_sample_read(struct tewa_rx_sample *s,
 xrdp = patch_xgpon_start(xrdp)
 xrdp = insert_before(xrdp, entry, pre)
 print("[OK] XG-PON BBH_RX_WAN -> VIQ6/7，已加入五阶段 Credit 采样")
+print("[OK] XG-PON VIQ6/7 限额低 20 位为 0x023ff 和 0x043ff，保留高 12 位")
 
 # 偏移、队列步长和字段宽度核对自原厂 rdpa.ko 的 DSPTCHR 寄存器表及 getter。
 debug_path = xrdp_path.with_name("bcm6856_debug.c")
