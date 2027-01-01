@@ -70,6 +70,10 @@ static unsigned atomic_xchg(unsigned *p, unsigned v) {
 }
 #define strscpy(dst, src, n) snprintf(dst, n, "%s", src)
 #define ngpon_regs_safe(p) ((p)->safe && (p)->mac.hw_mode == 2)
+#define BCM6856_PON_MODE_XGSPON 3
+static inline bool pon_mode_is_ngpon(unsigned mode) {
+    return mode == BCM6856_PON_MODE_XGPON || mode == BCM6856_PON_MODE_XGSPON;
+}
 #define gpon_regs_safe(p) ((p)->safe && (p)->mac.hw_mode == 1)
 #define ngpon_set_tx_enable(p, on) do { if (on) abort(); (p)->writes++; } while (0)
 #define gpon_set_tx_enable(p, on, rng) ngpon_set_tx_enable(p, on)
