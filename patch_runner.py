@@ -86,7 +86,7 @@ def patch_driver(source):
     source = before(source, "\t\tbcm6856_pon_tx_cfg_writeb_locked(priv, 3U, 0U);",
                     "\t\tbcm6856_pon_tx_cfg_writeb_locked(priv, 8U, 0U);\n")
     source = before(source, "\twriteb_relaxed(0U, priv->bbh + BCM6856_BBH_PON_TX_CFG + 7U);",
-                    "\twriteb_relaxed(xgpon && excl_q == 13U ? 13U : 0U,\n"
+                    "\twriteb_relaxed(mode == BCM6856_XRDP_PON_XGPON ? 13U : 0U,\n"
                     "\t\t       priv->bbh + BCM6856_BBH_PON_TX_CFG + 8U);\n")
     source = before(source, "static void bcm6856_mib_work_fn(struct work_struct *work)", GUARD)
     return before(source, "\tif (!READ_ONCE(priv->stopping))\n"
@@ -97,10 +97,10 @@ def patch_driver(source):
 def patch_runner(directory):
     # 变更涉及汇编时序和共享内存布局，上游有改动时先停止，避免静默误套。
     hashes = {
-        "rnr-asm.py": "659c83e2e15a4fe0069b8428d84dfff9320cc49b383ca6bac0ee156b7989fa7f",
-        "rnr_worker.S": "9c9b0e8d24583d4de512eb94ac8b7ffabe2975864c87fbcb59cae61962d8d017",
-        "rnr_host_bridge.S": "b62a5baf34d146452d8b4cebf9b9826ba02926e55c0e8f040db41c63bafe9e28",
-        "rnr_natc_fastpath.S": "a191b1e280d6ce97f9659f564e1f022392339277bcb0286d4fd4625b034f706a",
+        "rnr-asm.py": "93000348b928e376e045dbe865d4d9787d40a584a0753c6f4193220a0b6c7a1a",
+        "rnr_worker.S": "c86377f44dd8115f393471ebd0855739748db49e0caa38962bc7c0ea9f1dd31b",
+        "rnr_host_bridge.S": "280402ee908ba1d1b75ae44c444943a48a40f89463ae2b59d043fad8d387bc3d",
+        "rnr_natc_fastpath.S": "76283f33a3f32350b14345aa541c390db6e71f827455af01a9c21192738a27bd",
     }
     for name, expected in hashes.items():
         if hashlib.sha256((directory / name).read_bytes()).hexdigest() != expected:

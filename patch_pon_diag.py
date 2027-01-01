@@ -113,25 +113,31 @@ bool bcm6856_pon_take_tx_fault_locked(struct bcm6856_pon_dev *pon)
 
 """ + anchor)
     # 两个接收队列都进入同一个 PLOAM 分发器。已锁存时只允许紧急控制类消息继续走原解析。
-    rx = """	if (!pon || !data || !len)
-		return;
+    # 上游 7d1ccb3 把分发改为 pon_mode_is_ngpon()，并补充了 GPON 分支。
+    rx = """\tif (!pon || !data || !len)
+\t\treturn;
 
-	if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON)
-		ngpon_rx_ploam_xgpon(pon, data, len);"""
-    ngpon = replace_once(ngpon, rx, """	if (!pon || !data || !len)
-		return;
+\tif (pon_mode_is_ngpon(pon->mac.hw_mode))
+\t\tngpon_rx_ploam_xgpon(pon, data, len);
+\telse if (pon->mac.hw_mode == BCM6856_PON_MODE_GPON)
+\t\tngpon_rx_ploam_gpon(pon, data, len);"""
+    ngpon = replace_once(ngpon, rx, """\tif (!pon || !data || !len)
+\t\treturn;
 
-	if (bcm6856_pon_take_tx_fault_locked(pon)) {
-		if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON &&
-		    (len < 40U || data[2] != XGPON_PLOAMD_DISABLE_SN))
-			return;
-		if (pon->mac.hw_mode == BCM6856_PON_MODE_GPON &&
-		    (len < 12U || data[1] != GPON_PLOAMD_DISABLE_SN))
-			return;
-	}
+\tif (bcm6856_pon_take_tx_fault_locked(pon)) {
+\t\tif (pon_mode_is_ngpon(pon->mac.hw_mode) &&
+\t\t    (len < 40U || data[2] != XGPON_PLOAMD_DISABLE_SN))
+\t\t\treturn;
+\t\tif (pon->mac.hw_mode == BCM6856_PON_MODE_GPON &&
+\t\t    (len < 12U || data[1] != GPON_PLOAMD_DISABLE_SN))
+\t\t\treturn;
+\t}
 
-	if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON)
-		ngpon_rx_ploam_xgpon(pon, data, len);""")
+\tif (pon_mode_is_ngpon(pon->mac.hw_mode))
+\t\tngpon_rx_ploam_xgpon(pon, data, len);
+\telse if (pon->mac.hw_mode == BCM6856_PON_MODE_GPON)
+\t\tngpon_rx_ploam_gpon(pon, data, len);""")
+
     old = "\tret = bcm6856_pon_bob_set_tx_allow(pon, allow);"
     main = replace_once(main, old, """	/* 与工作项共用同一把锁。关断请求永远允许，故障时拒绝使能。 */
 	if (allow && bcm6856_pon_take_tx_fault_locked(pon)) {
@@ -143,3 +149,38 @@ bool bcm6856_pon_take_tx_fault_locked(struct bcm6856_pon_dev *pon)
 			ret = -EPERM;
 	}""")
     return ngpon, main, header
+
+
+def patch_selftest_rx(source):
+    """hw_selftest: 把 BBH_RX 错误计数纳入 bbh_ok，并在 detail log 中输出增量。"""
+    old_bbh_ok = (
+        "\t\tbbh_ok = (xmit_rc == 0) &&\n"
+        "\t\t\t ((tx_ddr1 > tx_ddr0) || (tx_pkt1 > tx_pkt0)) &&\n"
+        "\t\t\t (tx_drop1 == tx_drop0);"
+    )
+    new_bbh_ok = (
+        "\t\tbbh_ok = (xmit_rc == 0) &&\n"
+        "\t\t\t((tx_ddr1 > tx_ddr0) || (tx_pkt1 > tx_pkt0)) &&\n"
+        "\t\t\t(tx_drop1 == tx_drop0) &&\n"
+        "\t\t\t(rx_err1 == rx_err0);"
+    )
+    source = replace_once(source, old_bbh_ok, new_bbh_ok)
+    old_log = (
+        "\t\t  \"mode=%s pll0=0x%04x pll1=0x%04x mac=%u lpbk=%u"
+        " ddr_pd=+%u tx_pkt=+%u flush=+%u rx_in=+%u laser_off=%u\","
+    )
+    new_log = (
+        "\t\t  \"mode=%s pll0=0x%04x pll1=0x%04x mac=%u lpbk=%u"
+        " ddr_pd=+%u tx_pkt=+%u flush=+%u rx_in=+%u rx_err=+%u laser_off=%u\","
+    )
+    source = replace_once(source, old_log, new_log)
+    old_args = (
+        "\t\t  tx_flush1 - tx_flush0, rx_in1 - rx_in0,\n"
+        "\t\t  laser_safe ? 1U : 0U);"
+    )
+    new_args = (
+        "\t\t  tx_flush1 - tx_flush0, rx_in1 - rx_in0,\n"
+        "\t\t  rx_err1 - rx_err0, laser_safe ? 1U : 0U);"
+    )
+    return replace_once(source, old_args, new_args)
+

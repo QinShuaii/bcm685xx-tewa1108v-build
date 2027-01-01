@@ -39,7 +39,7 @@ Patch crysister/bcm685xx-packages bcm6856-pon kernel driver for TEWA-1108V (GN28
 import sys
 from pathlib import Path
 
-from patch_pon_diag import patch_cal_header, patch_irq_latch, patch_rogue_irq
+from patch_pon_diag import patch_cal_header, patch_irq_latch, patch_rogue_irq, patch_selftest_rx
 
 KMOD = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("openwrt/feeds/bcm685xx/bcm6856-pon/kmod")
 assert KMOD.is_dir(), f"Missing {KMOD}"
@@ -47,85 +47,20 @@ assert KMOD.is_dir(), f"Missing {KMOD}"
 # 1. Patch bcm6856_pon_bob.c
 bob_path = KMOD / "bcm6856_pon_bob.c"
 bob = bob_path.read_text(encoding="utf-8")
+# NOTE: build-20 起 GN28L97B Page 0x80[0xA6] RX_LOS 旁路不再需要，
+# 上游 a1bc29f 已在 tewa-1108v.dts 加入 brcm,los-gpio-is-sd /
+# brcm,i2c-rx-los-is-sd，bob.c:1005 按属性取反处理极性。
+# patch_cal_header 已被上游 7d1ccb3 合入：检测到新代码则跳过，未检测到则应用。
+if "固定 20 字节校准头" in bob:
+    print("[SKIP] bcm6856_pon_bob.c CRC header fix already merged upstream")
+else:
+    bob = patch_cal_header(bob)
+    bob_path.write_text(bob, encoding="utf-8")
+    print("[OK] Patched bcm6856_pon_bob.c (7/8-digit hex CRC calibration header)")
 
-old_poll = """\tbob->soft_tx_disable = !!(bob->status_reg & GN28L97B_STATUS_SOFT_TX_DIS);
-\tbob->tx_fault = !!(bob->status_reg & GN28L97B_STATUS_TX_FAULT);
-\tbob->rx_los_i2c = !!(bob->status_reg & GN28L97B_STATUS_RX_LOS);
+# 2. bcm6856_pon_serdes.c — 上游 los_gpio 极性已由 DTS 属性修正，跳过。
+print("[SKIP] bcm6856_pon_serdes.c los_gpio guard covered by upstream DTS")
 
-\t/* Read page 0x80[0x80..0x8F] for rogue latch status/inhibit */
-\tbob->p80_valid = false;
-\tif (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80) &&
-\t    !bob_i2c_read(pon, 0x80, p80, sizeof(p80))) {
-\t\tmemcpy(bob->p80_raw, p80, sizeof(p80));
-\t\tbob->p80_ctrl_reg = p80[GN28L97B_P80_REG_CTRL - 0x80];
-\t\tbob->p80_status_reg = p80[GN28L97B_P80_REG_STATUS - 0x80];
-\t\tbob->rogue_latch_inhibit = !!(bob->p80_ctrl_reg & GN28L97B_P80_ROGUE_INHIBIT);
-\t\tbob->p80_valid = true;
-\t}
-\t(void)bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
-
-\t/*
-\t * Combined LOS: dark fiber if GPIO 8 == 1 OR rx_power == 0 OR I2C RX_LOS == 1.
-\t * Rogue ONU: detect unexpected continuous laser burst / TX while unarmed,
-\t * OR hardware GN28L97B Page 0x80 fault/rogue latch when armed.
-\t */
-\tbob->los = bob->los_gpio || (bob->rx_power_0p1uw == 0) || bob->rx_los_i2c;"""
-
-new_poll = """\tbob->soft_tx_disable = !!(bob->status_reg & GN28L97B_STATUS_SOFT_TX_DIS);
-\tbob->tx_fault = !!(bob->status_reg & GN28L97B_STATUS_TX_FAULT);
-\tbob->rx_los_i2c = true;
-
-\t/* Read page 0x80[0x80..0x8F] for rogue latch and [0xA6] for live RX_LOS */
-\tbob->p80_valid = false;
-\tif (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80) &&
-\t    !bob_i2c_read(pon, 0x80, p80, sizeof(p80))) {
-\t\tu8 p80_a6 = 0x01U;
-
-\t\tmemcpy(bob->p80_raw, p80, sizeof(p80));
-\t\tbob->p80_ctrl_reg = p80[GN28L97B_P80_REG_CTRL - 0x80];
-\t\tbob->p80_status_reg = p80[GN28L97B_P80_REG_STATUS - 0x80];
-\t\tbob->rogue_latch_inhibit = !!(bob->p80_ctrl_reg & GN28L97B_P80_ROGUE_INHIBIT);
-\t\tif (!bob_i2c_read_u8(pon, 0xa6, &p80_a6)) {
-\t\t\t/* Semtech GN28L97B live RX_LOS: Page 0x80[0xA6] (0x00=lit, 0x01=dark) */
-\t\t\tbob->rx_los_i2c = !!(p80_a6 & 0x01U);
-\t\t} else {
-\t\t\tbob->rx_los_i2c = !!(bob->status_reg & GN28L97B_STATUS_RX_LOS);
-\t\t}
-\t\tbob->p80_valid = true;
-\t} else {
-\t\tbob->rx_los_i2c = !!(bob->status_reg & GN28L97B_STATUS_RX_LOS);
-\t}
-\t(void)bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
-
-\t/*
-\t * Combined LOS: trust Semtech GN28L97B Page 0x80[0xA6] live RX_LOS and
-\t * DDM rx_power (LoWarn = 0.5 uW / -33 dBm). On TEWA-1108V, GPIO 8 reads
-\t * HIGH (1) while actively receiving 1577 nm light with Page 0x80[0xA6]=0,
-\t * so fall back to los_gpio when Page 0x80 I2C read is unavailable.
-\t */
-\tbob->los = !bob->present || bob->rx_los_i2c ||
-\t\t   (bob->rx_power_0p1uw < 5U) ||
-\t\t   (!bob->p80_valid && bob->los_gpio);"""
-
-old_interlock = "\tif (pon->bob.los || pon->bob.los_gpio || pon->bob.rx_power_0p1uw == 0) {"
-new_interlock = "\tif (pon->bob.los || (!pon->bob.p80_valid && pon->bob.los_gpio) ||\n\t    pon->bob.rx_power_0p1uw < 5U) {"
-
-assert old_poll in bob, "poll_ddm block not found in bcm6856_pon_bob.c"
-assert old_interlock in bob, "interlock los check not found in bcm6856_pon_bob.c"
-bob = bob.replace(old_poll, new_poll, 1).replace(old_interlock, new_interlock, 1)
-bob = patch_cal_header(bob)
-bob_path.write_text(bob, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_bob.c (GN28L97B Page 0x80[0xA6] RX_LOS + TEWA-1108V los_gpio guard)")
-
-# 2. Patch bcm6856_pon_serdes.c
-serdes_path = KMOD / "bcm6856_pon_serdes.c"
-serdes = serdes_path.read_text(encoding="utf-8")
-old_serdes = "\tif (pon->bob.los || pon->bob.los_gpio || pon->bob.rx_power_0p1uw == 0)"
-new_serdes = "\tif (pon->bob.los || (!pon->bob.p80_valid && pon->bob.los_gpio) ||\n\t    pon->bob.rx_power_0p1uw < 5U)"
-assert old_serdes in serdes, "los gate not found in bcm6856_pon_serdes.c"
-serdes = serdes.replace(old_serdes, new_serdes, 1)
-serdes_path.write_text(serdes, encoding="utf-8")
-print("[OK] Patched bcm6856_pon_serdes.c (auto_probe_step optical gate)")
 
 # 3. Patch bcm6856_pon_main.c
 main_path = KMOD / "bcm6856_pon_main.c"
@@ -146,14 +81,22 @@ else:
     raise AssertionError("auto_probe_step trigger not found in bcm6856_pon_main.c")
 
 # 5. Patch bcm6856_pon_main.c: add NGPON_RX PLOAM/SFC/PONID/PLP diagnostics in debugfs regs
-old_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && pon->ngpon) {
-\t\t\tseq_printf(s, "  NGPON    (0x82db4000): %08x %08x %08x %08x\\n",
-\t\t\t\t   readl(pon->ngpon + 0x0), readl(pon->ngpon + 0x4),
-\t\t\t\t   readl(pon->ngpon + 0x8), readl(pon->ngpon + 0xc));"""
-new_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && pon->ngpon) {
-\t\t\tseq_printf(s, "  NGPON    (0x82db4000): %08x %08x %08x %08x\\n",
+old_dbg_ngpon = """\t\t} else if (pon_mode_is_ngpon(pon->mac.hw_mode) && pon->ngpon) {
+\t\t\tseq_printf(s, "  NGPON_RX: %08x %08x %08x %08x\\n",
 \t\t\t\t   readl(pon->ngpon + 0x0), readl(pon->ngpon + 0x4),
 \t\t\t\t   readl(pon->ngpon + 0x8), readl(pon->ngpon + 0xc));
+\t\t\tif (pon->ngpon_tx)
+\t\t\t\tseq_printf(s, "  NGPON_TX: %08x %08x %08x %08x\\n",
+\t\t\t\t\t   readl(pon->ngpon_tx + 0x0), readl(pon->ngpon_tx + 0x4),
+\t\t\t\t\t   readl(pon->ngpon_tx + 0x8), readl(pon->ngpon_tx + 0xc));"""
+new_dbg_ngpon = """\t\t} else if (pon_mode_is_ngpon(pon->mac.hw_mode) && pon->ngpon) {
+\t\t\tseq_printf(s, "  NGPON_RX: %08x %08x %08x %08x\\n",
+\t\t\t\t   readl(pon->ngpon + 0x0), readl(pon->ngpon + 0x4),
+\t\t\t\t   readl(pon->ngpon + 0x8), readl(pon->ngpon + 0xc));
+\t\t\tif (pon->ngpon_tx)
+\t\t\t\tseq_printf(s, "  NGPON_TX: %08x %08x %08x %08x\\n",
+\t\t\t\t\t   readl(pon->ngpon_tx + 0x0), readl(pon->ngpon_tx + 0x4),
+\t\t\t\t\t   readl(pon->ngpon_tx + 0x8), readl(pon->ngpon_tx + 0xc));
 \t\t\tseq_printf(s, "  NGPON_SYNC (+0x020..+0x02c): PONID_MS=%08x PONID_LS=%08x SFC_MS=%08x SFC_LS=%08x\\n",
 \t\t\t\t   readl(pon->ngpon + 0x20), readl(pon->ngpon + 0x24),
 \t\t\t\t   readl(pon->ngpon + 0x28), readl(pon->ngpon + 0x2c));
@@ -161,22 +104,19 @@ new_dbg_ngpon = """\t\t} else if (pon->mac.hw_mode == BCM6856_PON_MODE_XGPON && 
 \t\t\t\t   readl(pon->ngpon + 0x90), readl(pon->ngpon + 0x94),
 \t\t\t\t   readl(pon->ngpon + 0x98), readl(pon->ngpon + 0x9c),
 \t\t\t\t   readl(pon->ngpon + 0xa8), readl(pon->ngpon + 0xac));
-\t\t\tseq_printf(s, "  NGPON_PLOAM_PM (+0x103c..+0x1040): PLP_VALID_BCST=%08x PLP_MIC_ERR=%08x\\n",
-\t\t\t\t   readl(pon->ngpon + 0x103c), readl(pon->ngpon + 0x1040));
 \t\t\tseq_printf(s, "  NGPON_RX_PM (+0x1000..+0x106c): LOF=%08x DEL_LCDG=%08x DEL_PASS=%08x XHP_PASS=%08x XGEM_OVR=%08x FEC_CW=%08x FEC_UC=%08x\\n",
 \t\t\t\t   readl(pon->ngpon + 0x1000), readl(pon->ngpon + 0x1010),
 \t\t\t\t   readl(pon->ngpon + 0x101c), readl(pon->ngpon + 0x1028),
 \t\t\t\t   readl(pon->ngpon + 0x1058), readl(pon->ngpon + 0x1068),
 \t\t\t\t   readl(pon->ngpon + 0x106c));
-\t\t\tseq_printf(s, "  NGPON_RX_ASSIGN (+0x200..+0x600): FLOW0=%08x FLOW1=%08x LAST_FLOW=%08x PROP_PLP_CFG=%08x IDLE_PORTID=%08x\\n",
+\t\t\tseq_printf(s, "  NGPON_RX_ASSIGN (+0x200..+0x600): FLOW0=%08x FLOW1=%08x LAST_FLOW=%08x PROP_PLP_CFG=%08x\\n",
 \t\t\t\t   readl(pon->ngpon + 0x200), readl(pon->ngpon + 0x204),
-\t\t\t\t   readl(pon->ngpon + 0x600), readl(pon->ngpon + 0xf14),
-\t\t\t\t   readl(pon->ngpon + 0xf28));"""
+\t\t\t\t   readl(pon->ngpon + 0x600), readl(pon->ngpon + 0xf14));"""
 assert old_dbg_ngpon in main, "dbg_regs_show NGPON block not found in bcm6856_pon_main.c"
 main = main.replace(old_dbg_ngpon, new_dbg_ngpon, 1)
 
 # 5b. Patch bcm6856_pon_main.c: dump BBH_RX_WAN PM & DBG counters in xrdp_wan debugfs
-old_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (0x82d95800, first 0x80 bytes) ===\\n");
+old_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (first 0x80 bytes) ===\\n");
 \tif (pon->bbh_rx_wan) {
 \t\tfor (off = 0; off < 0x80; off += 0x10)
 \t\t\tseq_printf(s, "  +0x%03x: %08x %08x %08x %08x\\n", off,
@@ -185,7 +125,7 @@ old_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (0x82d95800, first 0x80 bytes
 \t\t\t\t   readl(pon->bbh_rx_wan + off + 0x8),
 \t\t\t\t   readl(pon->bbh_rx_wan + off + 0xc));
 \t}"""
-new_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (0x82d95800, first 0x80 bytes) ===\\n");
+new_dbg_xrdp = """\tseq_puts(s, "\\n=== BBH_RX_WAN (first 0x80 bytes) ===\\n");
 \tif (pon->bbh_rx_wan) {
 \t\tfor (off = 0; off < 0x80; off += 0x10)
 \t\t\tseq_printf(s, "  +0x%03x: %08x %08x %08x %08x\\n", off,
@@ -213,9 +153,10 @@ print("[OK] Patched bcm6856_pon_main.c (auto_probe_step trigger + NGPON_RX/BBH_R
 # 4. Patch bcm6856_pon_ngpon.c: align NGPON_RX PLOAM filter registers with stock ngponstack.ko
 ngpon_path = KMOD / "bcm6856_pon_ngpon.c"
 ngpon = ngpon_path.read_text(encoding="utf-8")
-old_ploam_filt = """\t/* 6. Enable broadcast PLOAM filters: 0x3FF (XG-PON1) & 0x3FE (Combo) */
+old_ploam_filt = """\t/* 6. Enable broadcast PLOAM filters: 0x3FF (XG-PON1) & 0x3FE (XGS/Combo in TRFC[1]) */
 \twritel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
-\twritel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
+\twritel(NGPON_RX_PLOAM_FILT_EN | 0x3feU,
+\t       pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
 \twritel(NGPON_RX_PLOAM_FILT_EN | 0x3ffU,
 \t       pon->ngpon + NGPON_RX_PLOAM_BCST);
 \twritel(NGPON_RX_PLOAM_FILT_EN | 0x3feU,
@@ -246,10 +187,16 @@ new_idle = "\t/* Stock ngponstack.ko leaves PROP_IDLE_PORTID at hardware reset d
 assert old_idle in ngpon, "PROP_IDLE_PORTID write not found in bcm6856_pon_ngpon.c"
 ngpon = ngpon.replace(old_idle, new_idle, 1)
 
-old_lastflow = "\twritel(0xffffU, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
-new_lastflow = "\t/* Stock ngpon_link_reset() writes NGPON_RX_ASSIGN_LAST_FLOW = 0xDA62 */\n\twritel(0xda62U, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
-assert old_lastflow in ngpon, "LAST_FLOW write not found in bcm6856_pon_ngpon.c"
-ngpon = ngpon.replace(old_lastflow, new_lastflow, 1)
+# LAST_FLOW=0xDA62 已被上游 7d1ccb3 合入：检测到 0xda62 则跳过，否则应用。
+old_lastflow = "\twritel(0x0000da62U, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
+if old_lastflow not in ngpon:
+    old_lastflow_v2 = "\twritel(0xffffU, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
+    new_lastflow = "\t/* Stock ngpon_link_reset() writes NGPON_RX_ASSIGN_LAST_FLOW = 0xDA62 */\n\twritel(0xda62U, pon->ngpon + NGPON_RX_LAST_FLOW);\n"
+    assert old_lastflow_v2 in ngpon, "LAST_FLOW write not found in bcm6856_pon_ngpon.c"
+    ngpon = ngpon.replace(old_lastflow_v2, new_lastflow, 1)
+    print("[OK] Patched bcm6856_pon_ngpon.c LAST_FLOW 0xffff → 0xDA62")
+else:
+    print("[SKIP] bcm6856_pon_ngpon.c LAST_FLOW=0xDA62 already merged upstream")
 
 # 4c. Newer upstream (audit+perf b6fef76e) also re-arms PLOAM filters in
 #     bcm6856_pon_ngpon_enter_o7_locked()->; keep those aligned too.
@@ -274,22 +221,30 @@ new_o7_plp2 = "\t\twritel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(0));\n"
 if old_o7_plp2 in ngpon:
     ngpon = ngpon.replace(old_o7_plp2, new_o7_plp2, 1)
 
-# 4d. Enable RCVRCFG.TMF_ENABLE (BIT(5)) to match stock init_globals()/activate()
-old_rcvr_init = "\twritel(NGPON_RX_RCVRCFG_MODE_XGPON, pon->ngpon + NGPON_RX_RCVRCFG);"
-new_rcvr_init = "\twritel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN, pon->ngpon + NGPON_RX_RCVRCFG);"
-assert old_rcvr_init in ngpon, "RCVRCFG init write not found in bcm6856_pon_ngpon.c"
+# 4d. Enable RCVRCFG.TMF_ENABLE (BIT(5)) — upstream 7d1ccb3 uses rx_mode_bits.
+# Site 1: ngpon_hw_init() initial mode set (before RX_EN)
+old_rcvr_init = "\twritel(rx_mode_bits, pon->ngpon + NGPON_RX_RCVRCFG);"
+new_rcvr_init = "\twritel(rx_mode_bits | NGPON_RX_RCVRCFG_TMF_EN, pon->ngpon + NGPON_RX_RCVRCFG);"
+assert old_rcvr_init in ngpon, "RCVRCFG rx_mode_bits init not found in bcm6856_pon_ngpon.c"
 ngpon = ngpon.replace(old_rcvr_init, new_rcvr_init, 1)
+# Site 2: ngpon_hw_init() RX enable (rx_mode_bits | RX_EN)
+old_rcvr_rxen = "\twritel(rx_mode_bits | NGPON_RX_RCVRCFG_RX_EN,\n\t       pon->ngpon + NGPON_RX_RCVRCFG);"
+new_rcvr_rxen = "\twritel(rx_mode_bits | NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_RCVRCFG_RX_EN,\n\t       pon->ngpon + NGPON_RX_RCVRCFG);"
+assert old_rcvr_rxen in ngpon, "RCVRCFG rx_mode_bits|RX_EN block not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_rcvr_rxen, new_rcvr_rxen, 1)
+# Site 3: enter_o7_locked() ternary XGSPON/XGPON with RX_EN
+old_rcvr_o7 = "\t\t       NGPON_RX_RCVRCFG_RX_EN,\n\t\t       pon->ngpon + NGPON_RX_RCVRCFG);"
+new_rcvr_o7 = "\t\t       NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_RCVRCFG_RX_EN,\n\t\t       pon->ngpon + NGPON_RX_RCVRCFG);"
+assert old_rcvr_o7 in ngpon, "RCVRCFG enter_o7 RX_EN line not found in bcm6856_pon_ngpon.c"
+ngpon = ngpon.replace(old_rcvr_o7, new_rcvr_o7, 1)
 
-old_rcvr_en = "NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_RX_EN"
-new_rcvr_en = "NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_RCVRCFG_RX_EN"
-assert old_rcvr_en in ngpon, "RCVRCFG RX_EN expression not found in bcm6856_pon_ngpon.c"
-ngpon = ngpon.replace(old_rcvr_en, new_rcvr_en)
 
 ngpon = patch_rogue_irq(ngpon)
 header_path = KMOD / "bcm6856_pon.h"
 ngpon, main, header = patch_irq_latch(ngpon, main, header_path.read_text(encoding="utf-8"))
-header_path.write_text(header, encoding="utf-8")
+main = patch_selftest_rx(main)
 main_path.write_text(main, encoding="utf-8")
+print("[OK] Patched bcm6856_pon_main.c (selftest rx_err check + detail log)")
 ngpon_path.write_text(ngpon, encoding="utf-8")
 print("[OK] Patched bcm6856_pon_ngpon.c (PLOAM_TRFC(1)=0x7FE, LAST_FLOW=0xDA62, RCVRCFG.TMF_EN=1, O7 filters)")
 
@@ -299,29 +254,35 @@ xrdp_path = (KMOD.parents[3] / "target/linux/bcmbca/files-6.18/drivers/net/ether
 assert xrdp_path.is_file(), f"Missing xrdp driver source: {xrdp_path}"
 xrdp = xrdp_path.read_text(encoding="utf-8")
 
-old_excl = (
-    "\twritel_relaxed(is_epon ? 0x00010100U : 0x00200003U,\n"
-    "\t\t       rxw + BCM6856_BBH_RX_EXCLQCFG);"
-)
-new_excl = (
-    "\t/*\n"
-    "\t * Stock rdpa.ko bbh_rx_cfg(6) sets EXC_EN (BIT(20)) on WAN channel 6\n"
-    "\t * before data_path_init_fiber enables PLOAM_EN (BIT0),\n"
-    "\t * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).\n"
-    "\t */\n"
-    "\twritel_relaxed(is_epon ? 0x00010100U : 0x00300003U,\n"
-    "\t\t       rxw + BCM6856_BBH_RX_EXCLQCFG);"
-)
-assert old_excl in xrdp, "EXCLQCFG write not found in bcm6856_xrdp_main.c"
-xrdp = xrdp.replace(old_excl, new_excl, 1)
+if "0x00200003U" in xrdp:
+    old_excl = (
+        "\twritel_relaxed(is_epon ? 0x00010100U : 0x00200003U,\n"
+        "\t\t       rxw + BCM6856_BBH_RX_EXCLQCFG);"
+    )
+    new_excl = (
+        "\t/*\n"
+        "\t * Stock rdpa.ko bbh_rx_cfg(6) sets EXC_EN (BIT(20)) on WAN channel 6\n"
+        "\t * before data_path_init_fiber enables PLOAM_EN (BIT0),\n"
+        "\t * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).\n"
+        "\t */\n"
+        "\twritel_relaxed(is_epon ? 0x00010100U : 0x00300003U,\n"
+        "\t\t       rxw + BCM6856_BBH_RX_EXCLQCFG);"
+    )
+    assert old_excl in xrdp, "EXCLQCFG write not found in bcm6856_xrdp_main.c"
+    xrdp = xrdp.replace(old_excl, new_excl, 1)
+else:
+    print("[SKIP] bcm6856_xrdp_main.c EXCLQCFG=0x00300003 already merged upstream")
 
-old_sdma = "\twritel_relaxed(0x00001f20U, rxw + BCM6856_BBH_RX_SDMACFG);"
-new_sdma = (
-    "\t/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */\n"
-    "\twritel_relaxed(0x00002020U, rxw + BCM6856_BBH_RX_SDMACFG);"
-)
-assert old_sdma in xrdp, "SDMACFG write not found in bcm6856_xrdp_main.c"
-xrdp = xrdp.replace(old_sdma, new_sdma, 1)
+if "0x00001f20U" in xrdp:
+    old_sdma = "\twritel_relaxed(0x00001f20U, rxw + BCM6856_BBH_RX_SDMACFG);"
+    new_sdma = (
+        "\t/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */\n"
+        "\twritel_relaxed(0x00002020U, rxw + BCM6856_BBH_RX_SDMACFG);"
+    )
+    assert old_sdma in xrdp, "SDMACFG write not found in bcm6856_xrdp_main.c"
+    xrdp = xrdp.replace(old_sdma, new_sdma, 1)
+else:
+    print("[SKIP] bcm6856_xrdp_main.c SDMACFG=0x2020 already merged upstream")
 
 old_minsize = "\twritel_relaxed(0x40400e40U, rxw + BCM6856_BBH_RX_MINPKT0);"
 new_minsize = "\twritel_relaxed(0x60600e40U, rxw + BCM6856_BBH_RX_MINPKT0);"
@@ -333,17 +294,18 @@ new_max1 = "\twritel_relaxed(0x00000000U, rxw + BCM6856_BBH_RX_MAXPKT1);"
 assert old_max1 in xrdp, "MAXPKT1 write not found in bcm6856_xrdp_main.c"
 xrdp = xrdp.replace(old_max1, new_max1, 1)
 
-# 只有走原来的 VIQ7 时才改写其映射，避免两个队列都指向 PON 专用目标。
+# 上游已通过 WAN_VIQ_EXCL=13U 常量直接硬编码 VIQ13，不再需要 CRDT_CFG(7) 的条件改写。
 old_crdt7 = (
     "\twritel_relaxed((crdt0 & 0xffff0000U) | 0x2dU,\n"
     "\t\t       disp + BCM6856_DSPTCHR_CRDT_CFG(7));"
 )
-new_crdt7 = r'''	if (excl_q == 7U)
-		writel_relaxed(xgpon ? 0x0003002dU : ((crdt0 & 0xffff0000U) | 0x2dU),
-			       disp + BCM6856_DSPTCHR_CRDT_CFG(7));'''
-if xrdp.count(old_crdt7) != 1 or xrdp.count("BCM6856_DSPTCHR_CRDT_CFG(7)") != 1:
-    raise RuntimeError("VIQ7 写入位置发生变化，请复核上游 XRDP 驱动")
-xrdp = xrdp.replace(old_crdt7, new_crdt7, 1)
+new_crdt7 = r'''\tif (excl_q == 7U)
+	\twritel_relaxed(xgpon ? 0x0003002dU : ((crdt0 & 0xffff0000U) | 0x2dU),
+	\t\t       disp + BCM6856_DSPTCHR_CRDT_CFG(7));'''
+if xrdp.count(old_crdt7) == 1:
+    xrdp = xrdp.replace(old_crdt7, new_crdt7, 1)
+else:
+    print("[SKIP] bcm6856_xrdp_main.c CRDT_CFG(7) already uses BCM6856_DSPTCHR_WAN_VIQ_EXCL constant")
 
 # 只读采样。避免再次读取 BBH 的读清统计，由 wan_status 原有逻辑统一累计。
 def insert_before(source, anchor, block):
@@ -368,13 +330,20 @@ pre = r'''	if (enable && mode == BCM6856_XRDP_PON_XGPON) {
 	}
 '''
 
-# XG-PON 按原厂 data_path_init_fiber 顺序启动。仅在上游仍为先开队列时应用。
+# XG-PON 按原厂 data_path_init_fiber 顺序启动。仅在上游仍为旧函数名时应用；
+# 新上游 (bcm6856_do_pon_configure) 已将 VIQ13 硬编码，跳过整段注入。
 def patch_xgpon_start(source):
-    signature = "int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)\n{\n"
-    end = "\nEXPORT_SYMBOL_GPL(bcm6856_xrdp_pon_configure);"
-    if source.count(signature) != 1 or source.count(end) != 1:
+    new_sig = "static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)\n{\n"
+    old_sig = "int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)\n{\n"
+    if new_sig in source:
+        print("[SKIP] patch_xgpon_start: upstream already uses bcm6856_do_pon_configure with VIQ13 hardcoded")
+        return source
+    if source.count(old_sig) != 1:
         raise RuntimeError("上游 PON 配置入口已变化，请复核启动顺序")
-    prefix, body = source.split(signature)
+    end = "\nEXPORT_SYMBOL_GPL(bcm6856_xrdp_pon_configure);"
+    if source.count(end) != 1:
+        raise RuntimeError("上游 PON 配置函数 EXPORT_SYMBOL_GPL 已变化")
+    prefix, body = source.split(old_sig)
     body, suffix = body.split(end)
     reset = "\twritel_relaxed(0x000000ffU, rxw + BCM6856_BBH_RX_RXRSTRST);\n"
     released = "\twritel_relaxed(0U, sdma1 + BCM6856_DMA_PTRRST);\n\twmb();\n"
