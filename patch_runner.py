@@ -96,14 +96,16 @@ def patch_driver(source):
 
 def patch_runner(directory):
     # 变更涉及汇编时序和共享内存布局，上游有改动时先停止，避免静默误套。
+    # 哈希按 LF 归一化后的内容计算：CI checkout 为 LF，本地 Windows checkout 为 CRLF。
     hashes = {
-        "rnr-asm.py": "93000348b928e376e045dbe865d4d9787d40a584a0753c6f4193220a0b6c7a1a",
-        "rnr_worker.S": "c86377f44dd8115f393471ebd0855739748db49e0caa38962bc7c0ea9f1dd31b",
-        "rnr_host_bridge.S": "280402ee908ba1d1b75ae44c444943a48a40f89463ae2b59d043fad8d387bc3d",
-        "rnr_natc_fastpath.S": "76283f33a3f32350b14345aa541c390db6e71f827455af01a9c21192738a27bd",
+        "rnr-asm.py": "16ae7f6322d5feb0e13a2225d20e7e6e007f2af65c565522ff86a13b2fdcb14d",
+        "rnr_worker.S": "60721f985e2aba23414a34cf19242da877d1efa413fdd7035ee4c36135fd45db",
+        "rnr_host_bridge.S": "eb3f3e2405ab2154add45c161fbf59b492495c04cf6d54c5fa8b99fb94e37f12",
+        "rnr_natc_fastpath.S": "8d0560670eaba70b7fff60047c4b331a6cf95829a71f2f51a295ceab5f3cd547",
     }
     for name, expected in hashes.items():
-        if hashlib.sha256((directory / name).read_bytes()).hexdigest() != expected:
+        data = (directory / name).read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError(f"上游 {name} 已变化，请复核 VIQ13 完成路径")
     asm = runpy.run_path(str(directory / "rnr-asm.py"))
     for name in ("rnr_host_bridge.S", "rnr_natc_fastpath.S"):
