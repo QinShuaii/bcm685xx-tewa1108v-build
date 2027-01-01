@@ -153,13 +153,19 @@ def harness(bob, ngpon, main):
 #include <string.h>
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint16_t u16;
+#define FH_BOB_MAGIC_LEN 16U
+enum bcm6856_bob_cal_fmt { BCM6856_CAL_FMT_NONE=0, BCM6856_CAL_FMT_GN28L97B_ASCII=1, BCM6856_CAL_FMT_FH_BINARY=2 };
 #define BIT(n) (1U << (n))
 #define GN28L97B_CAL_HDR_LEN 20
 #define GN28L97B_NUM_PAGES 5
 #define GN28L97B_PAGE_SIZE 128
 struct bcm6856_bob_cal {
     u8 table_00[128], table_80[128], table_81[128], table_82[128], table_83[128];
+    enum bcm6856_bob_cal_fmt fmt;
 };
+static int parse_fh_bob_cal_blob(const u8 *r, size_t n, struct bcm6856_bob_cal *c,
+                                  u32 *o, bool p) { (void)r;(void)n;(void)c;(void)o;(void)p; return -EINVAL; }
 static int hex_to_bin(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
